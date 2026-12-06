@@ -1,5 +1,21 @@
 # 更新日志
 
+## 2.9.8 - 2026-12-06
+
+本次为上游 2.9.7 同步版（fork 发布）：合并 `BigPizzaV3/CodexPlusPlus` v2.9.7（`57508abc`）的 Computer Use 扩展、Antigravity (T3 Code) 接入、聚合网关与用量历史修复等全部更新；发布渠道收敛为 Windows（x64 / arm64），并保持 fork 的加固与无广告策略。
+
+### 新增与优化
+
+- **同步上游 2.9.7 全部功能**：Computer Use 切换 Claude Desktop 运行时包与完整后台 `app_*` 控制、Antigravity (T3 Code) 一键接入、供应商大图压缩、用量历史工具执行元数据、聚合网关 Multi-Agent 协议修复等（详见上游 2.9.7 说明）。
+- **发布只构建 Windows**：Release 工作流停用 macOS DMG 与 Linux DEB/pacman，`latest.json` 只要求 Windows x64 附件，减少无效构建。
+- **更新源与文档指向 fork**：检查更新、下载、说明链接全部指向 `pedoc/CodexPlusPlus`。
+
+### 安全与加固
+
+- **上游新增的远程广告与遥测入口全部置空**：`ads.codexpp.cc`、`BigPizzaV3/Ad-List` 不进入构建，`ads.rs`、`load_ads`、注入包 `directFetchCodexPlusAds` 均返回空，赞助商预设为空；审计确认无第三方分析 SDK，诊断只写本地日志或本机 helper。
+- **保留 fork 加固**：更新器资产 SHA-256 与可信 `latest.json` 复验、脚本市场 SHA-256/白名单、微信 `allow_from` 必填且 fail-closed、helper Origin 白名单、诊断脱敏。
+- **删除会话时拒绝 Codex home 外的 rollout**：上游重构丢失的包含性校验已补回，数据库中被伪造或迁移的 `rollout_path` 无法删除 Codex home 之外的文件。
+
 ## 2.9.7 - 2026-12-06
 
 本次更新重点扩展了 Computer Use 能力：支持将目标运行时包切换为 **Claude Desktop 原生 Computer Use**（完整提供与官方一致的 41 个 MCP 工具面、系统说明、`app_*` 后台不抢焦点控制与「后台 / 全屏」双向模式切换），并新增 **Antigravity (T3 Code)** 一键接入；同时修复聚合网关 Multi-Agent 协议与重复模型显示、内置模型推理档位元数据、长会话用量历史证据保留及后台恢复慢 CDP 容错等问题。
