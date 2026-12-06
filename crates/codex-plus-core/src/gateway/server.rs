@@ -1,0 +1,1952 @@
+//! 网关的 HTTP 入口：`/gw/<agent>/...`。
+//!
+//! | 路径 | Agent | 说明 |
+//! |---|---|---|
+//! | `POST /gw/claude/v1/messages` | Claude Code | Anthropic Messages |
+//! | `POST /gw/claude/v1/messages/count_tokens` | Claude Code | token 计数 |
+//! | `GET /gw/claude/v1/models` | Claude Code | 模型列表（Anthropic 格式） |
+//! | `POST /gw/grok/v1/responses` | Grok | Responses，复用 Codex 代理的输出链路 |
+//! | `GET /gw/grok/v1/models` | Grok | 模型列表（OpenAI 格式） |
+//! | `POST /gw/codex/v1/responses` | Codex | Responses，同上（保留 ChatGPT 订阅后端的私有事件） |
+//! | `POST /gw/<agent>/v1/images/generations`、`/images/edits` | 任意 | 生图，发给这个 Agent 的「生图模型」（见 [`crate::gateway::images`]） |
+//!
+//! 身份靠路径，鉴权靠网关签发给该 Agent 的本地 token（`x-api-key` 或 `Authorization: Bearer`）。
+
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+
+use crate::gateway::agents;
+use crate::gateway::anthropic_inbound;
+use crate::gateway::anthropic_outbound::{
+    ResponsesSseToAnthropicSse, anthropic_error_body, anthropic_message_to_sse,
+    responses_json_to_anthropic,
+};
+use crate::gateway::key_pool::{self, KeySlot};
+use crate::gateway::pipeline::{
+    self, AnthropicPassthrough, GatewayRequest, GatewayUpstream, NativeAnthropicResponse,
+};
+use crate::gateway::route;
+use crate::gateway::store::{GatewaySettings, GatewayStore, token_matches};
+use crate::launcher::{
+    ProxyOpener, ProxyRequestLog, SseSink, current_time_ms, decode_protocol_proxy_request_body,
+    forward_protocol_proxy_stream, handle_protocol_proxy_connection, header_value_from_headers,
+    log_helper_response, non_stream_body_to_responses, write_http_response,
+};
+use crate::protocol_proxy::{ProxySessionHeaders, UpstreamProxyResponse, UpstreamWireApi};
+use crate::settings::SettingsStore;
+use crate::tools::ToolId;
+
+const JSON: &str = "application/json; charset=utf-8";
+
+/// 把 `/gw/claude/v1/messages` 拆成 (Agent, `/messages`)：去掉 `/v1` 前缀，兼容不带版本的写法。
+pub fn split_gateway_path(path: &str) -> Option<(ToolId, String)> {
+    let rest = path.strip_prefix("/gw/")?;
+    let (agent, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let agent = ToolId::parse(agent);
+    if matches!(agent, ToolId::Unknown(_)) && !crate::gateway::agents::is_generic(&agent) {
+        return None;
+    }
+    let tail = format!("/{tail}");
+    // 只去掉完整的 `/v1` 段：Gemini 的 `/v1beta/...` 原样保留。
+    let tail = match tail.strip_prefix("/v1") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') => rest,
+        _ => &tail,
+    };
+    let tail = if tail.is_empty() { "/" } else { tail };
+    Some((agent, tail.trim_end_matches('/').to_string()))
+}
+
+/// 查询串里的参数（不解码，token 只有 URL 安全字符）。
+fn query_param(path: &str, name: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// Anthropic 官方客户端（Claude Desktop）的连通性探针：`HEAD|GET /api/hello`。
+/// 这类请求不带认证头，按 liveness 放行（见 `handle` 里的 #3096 注释）。
+fn is_unauthenticated_health_probe(method: &str, tail: &str) -> bool {
+    matches!(method, "HEAD" | "GET") && tail == "/api/hello"
+}
+
+fn client_token(headers: &str) -> Option<String> {
+    if let Some(key) = header_value_from_headers(headers, "x-api-key")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(key);
+    }
+    header_value_from_headers(headers, "authorization").and_then(|value| {
+        let value = value.trim();
+        value
+            .strip_prefix("Bearer ")
+            .or_else(|| value.strip_prefix("bearer "))
+            .map(|token| token.trim().to_string())
+    })
+}
+
+async fn write_error(
+    stream: &mut tokio::net::TcpStream,
+    agent: &ToolId,
+    status: u16,
+    message: &str,
+) -> anyhow::Result<()> {
+    let body = match agent {
+        ToolId::Claude => anthropic_error_body(status, message),
+        _ => json!({ "error": { "message": message, "type": "gateway_error", "code": status } }),
+    };
+    write_http_response(
+        stream,
+        &crate::protocol_proxy::http_status_line(status),
+        JSON,
+        &serde_json::to_vec(&body)?,
+    )
+    .await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// `/gw/*` 的总入口，由 helper 连接处理函数调用。
+pub(crate) async fn handle(
+    stream: &mut tokio::net::TcpStream,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    read_ahead: Vec<u8>,
+    remote_addr_text: Option<String>,
+) -> anyhow::Result<()> {
+    // `path` 带查询串：取出 Gemini 的 `?key=` 后去掉，后面的日志、路由都只用路径。
+    let query_key = query_param(path, "key");
+    let path = path.split('?').next().unwrap_or(path);
+    let Some((agent, tail)) = split_gateway_path(path) else {
+        return write_error(stream, &ToolId::Claude, 404, "未知的本地服务路径").await;
+    };
+    if method == "OPTIONS" {
+        write_http_response(stream, "204 No Content", JSON, &[]).await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let Some(binding) = gateway.active_binding(&agent) else {
+        let message = format!(
+            "Codex++ 本地服务模式没有为 {} 开启，请在 Codex++ 里打开本地服务模式或切回直连供应商",
+            crate::tools::tool_display_name(&agent)
+        );
+        return write_error(stream, &agent, 503, &message).await;
+    };
+    // Anthropic 官方客户端（Claude Desktop）的连通性探针：`HEAD|GET /api/hello`
+    // 不带任何认证。它在真实推理请求之前发出，回 401 会被客户端当成「网关不可达」，
+    // 造成明明 POST /v1/messages 正常、连接状态却偶发显示断线的误报（#3096）。
+    // 按 liveness 处理：直接回 200 空响应，不泄露任何配置或 token 信息。
+    if is_unauthenticated_health_probe(method, &tail) {
+        log_helper_response(
+            "gateway.health_probe",
+            method,
+            path,
+            "200 OK",
+            remote_addr_text,
+        );
+        write_http_response(stream, "200 OK", JSON, &[]).await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    // Gemini 客户端把 Key 放在 `x-goog-api-key` 或查询串 `?key=` 里。
+    let provided = client_token(headers)
+        .or_else(|| header_value_from_headers(headers, "x-goog-api-key"))
+        .or(query_key)
+        .unwrap_or_default();
+    if !token_matches(&binding.token, provided.trim()) {
+        log_helper_response(
+            "gateway.unauthorized",
+            method,
+            path,
+            "401 Unauthorized",
+            remote_addr_text,
+        );
+        return write_error(
+            stream,
+            &agent,
+            401,
+            "本地服务 token 无效，请在 Codex++ 里重新应用本地服务模式",
+        )
+        .await;
+    }
+    // 查询串（Gemini 的 `?alt=sse`、`?key=`）不参与路由。
+    let tail = tail.split('?').next().unwrap_or_default().to_string();
+    if matches!(agent, ToolId::Unknown(_))
+        && let Some((model, action)) = crate::gateway::gemini_inbound::parse_gemini_path(&tail)
+    {
+        return handle_gemini(
+            stream,
+            &gateway,
+            agent,
+            (model, action),
+            method,
+            path,
+            headers,
+            body,
+            remote_addr_text,
+        )
+        .await;
+    }
+    match (&agent, method, tail.as_str()) {
+        (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "GET", "/responses") => {
+            crate::responses_websocket::handle(stream, headers, read_ahead, path, ProxyOpener::Gateway(agent)).await
+        }
+        (ToolId::Unknown(_), "POST", "/chat/completions") => {
+            handle_claude_messages(
+                stream,
+                &gateway,
+                agent.clone(),
+                // 要不要单独的 usage 块按请求里的 stream_options 定，解析请求体后再改。
+                Dialect::Chat {
+                    include_usage: false,
+                },
+                method,
+                path,
+                headers,
+                body,
+                remote_addr_text,
+            )
+            .await
+        }
+        (ToolId::Unknown(_), "GET", "/v1beta/models") => {
+            handle_gemini_models(stream, &gateway, &agent).await
+        }
+        (ToolId::Claude | ToolId::Unknown(_), "POST", "/messages") => {
+            handle_claude_messages(
+                stream,
+                &gateway,
+                agent.clone(),
+                Dialect::Anthropic,
+                method,
+                path,
+                headers,
+                body,
+                remote_addr_text,
+            )
+            .await
+        }
+        (ToolId::Claude | ToolId::Unknown(_), "POST", "/messages/count_tokens") => {
+            handle_claude_count_tokens(stream, &gateway, headers, body).await
+        }
+        (_, "GET", "/models") => handle_models(stream, &gateway, &agent).await,
+        // 旧版 Codex 以 ChatGPT 身份接入时远程压缩发 `/responses/compact`，原路径一路带给上游。
+        (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "POST", "/responses")
+        | (ToolId::Codex, "POST", "/responses/compact") => {
+            let request_body = match decode_protocol_proxy_request_body(
+                body,
+                header_value_from_headers(headers, "content-encoding").as_deref(),
+            ) {
+                Ok(body) => body,
+                Err(error) => return write_error(stream, &agent, 400, &error.to_string()).await,
+            };
+            let user_agent = header_value_from_headers(headers, "user-agent");
+            let session_id = header_value_from_headers(headers, "session-id")
+                .or_else(|| header_value_from_headers(headers, "x-grok-conv-id"));
+            // Codex 带自己的会话头和实验特性头，照旧传给上游。
+            let thread_id = header_value_from_headers(headers, "thread-id");
+            let beta_features = header_value_from_headers(headers, "x-codex-beta-features");
+            // Codex 的客户端身份头（originator、x-codex-* 等）照原样带给上游（#2783）。
+            let client_identity = client_identity_headers(&agent, headers);
+            handle_protocol_proxy_connection(
+                stream,
+                &request_body,
+                user_agent.as_deref(),
+                beta_features.as_deref(),
+                ProxySessionHeaders {
+                    session_id: session_id.as_deref(),
+                    thread_id: thread_id.as_deref(),
+                    opencode_session: None,
+                    client_identity: &client_identity,
+                },
+                method,
+                path,
+                remote_addr_text,
+                ProxyOpener::Gateway(agent),
+            )
+            .await
+        }
+        (_, "POST", "/images/generations" | "/images/edits") => {
+            let content_type =
+                header_value_from_headers(headers, "content-type").unwrap_or_default();
+            let user_agent = header_value_from_headers(headers, "user-agent");
+            handle_images(
+                stream,
+                &gateway,
+                &agent,
+                ImageRequest {
+                    edits: tail == "/images/edits",
+                    body,
+                    content_type: &content_type,
+                    user_agent: user_agent.as_deref(),
+                },
+                method,
+                path,
+                remote_addr_text,
+            )
+            .await
+        }
+        _ => write_error(stream, &agent, 404, &format!("本地服务不支持 {method} {tail}")).await,
+    }
+}
+
+/// 网关转发给上游的客户端身份头（#2783）：只有 Codex 的请求才带，
+/// 其它 Agent（Claude Code、Grok 等）按原有逻辑，一个都不透传。
+pub fn client_identity_headers(agent: &ToolId, raw_headers: &str) -> Vec<(String, String)> {
+    if *agent != ToolId::Codex {
+        return Vec::new();
+    }
+    crate::protocol_proxy::codex_client_identity_headers(raw_headers)
+}
+
+/// 一个生图请求：`/images/edits`（multipart）或 `/images/generations`（JSON）。
+pub(crate) struct ImageRequest<'a> {
+    pub edits: bool,
+    pub body: &'a [u8],
+    pub content_type: &'a str,
+    pub user_agent: Option<&'a str>,
+}
+
+/// Codex 以 ChatGPT 官方身份接入网关时，它的生图请求发到本地代理的 `/v1/images/...`
+/// （`openai_base_url`），不经过 `/gw/codex/...`。这时 Codex 的供应商是网关托管的那一个，
+/// 按直连模式转发会指回本地代理自己；改由网关按 Codex 的生图模型处理。
+pub(crate) async fn handle_codex_images_from_helper(
+    stream: &mut tokio::net::TcpStream,
+    request: ImageRequest<'_>,
+    method: &str,
+    path: &str,
+    remote_addr_text: Option<String>,
+) -> anyhow::Result<()> {
+    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    handle_images(
+        stream,
+        &gateway,
+        &ToolId::Codex,
+        request,
+        method,
+        path,
+        remote_addr_text,
+    )
+    .await
+}
+
+/// 生图：按「生图模型」排出上游依次试，鉴权失败、限流、上游出错时换下一家；最后一家的答复原样返回。
+async fn handle_images(
+    stream: &mut tokio::net::TcpStream,
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+    request: ImageRequest<'_>,
+    method: &str,
+    path: &str,
+    remote_addr_text: Option<String>,
+) -> anyhow::Result<()> {
+    let ImageRequest {
+        edits,
+        body,
+        content_type,
+        user_agent,
+    } = request;
+    let requested = crate::gateway::images::requested_model(body, content_type);
+    // 每次生图记一条请求日志（用量也从这里汇总）：类型记成 imageGenerations / imageEdits。
+    let mut log = ProxyRequestLog::begin(method, path, None, None);
+    log.set_agent(agent);
+    log.entry.model = requested.clone().unwrap_or_default();
+    log.entry.wire_api = if edits {
+        "imageEdits"
+    } else {
+        "imageGenerations"
+    }
+    .to_string();
+    let targets = match crate::gateway::images::targets(gateway, agent, requested.as_deref()) {
+        Ok(targets) => targets,
+        Err(message) => {
+            log.record_error("400", message.clone());
+            return write_error(stream, agent, 400, &message).await;
+        }
+    };
+    let count = targets.len();
+    let mut last_error = String::new();
+    for (index, target) in targets.into_iter().enumerate() {
+        let has_more = index + 1 < count;
+        let no_credentials = crate::gateway::store::ProviderCredentials::default();
+        let keys = crate::gateway::key_pool::order_credentials(
+            &target.relay,
+            "",
+            gateway
+                .provider(&target.relay.id)
+                .map_or(&no_credentials, |provider| &provider.credentials),
+            gateway.key_policy.mode,
+            None,
+            std::time::Instant::now(),
+            true,
+        )
+        .available;
+        // 主动限速：跳过名额满了的 Key（不排队），占到的名额持有到这一家的答复读完。
+        let limits = gateway
+            .provider(&target.relay.id)
+            .map(crate::gateway::store::GatewayProvider::key_limits)
+            .unwrap_or_default();
+        let Some((key, _slot)) = keys.into_iter().find_map(|key| {
+            key_pool::try_acquire(&key.key, limits, std::time::Instant::now())
+                .map(|slot| (key, slot))
+        }) else {
+            last_error = format!(
+                "{} 的 Key 都在冷却、熔断中或达到了 Codex++ 本地限速上限",
+                target.relay.name
+            );
+            continue;
+        };
+        let relay = match crate::gateway::accounts::prepare_relay(&key.relay).await {
+            Ok(relay) => relay,
+            Err(error) => {
+                last_error = format!("{}：{error:#}", target.relay.name);
+                continue;
+            }
+        };
+        let request = match &target.model {
+            Some(model) => crate::gateway::images::rewrite_model(body, content_type, model),
+            None => body.to_vec(),
+        };
+        log.entry.attempts += 1;
+        log.entry.relay_id = target.relay.id.clone();
+        log.entry.relay_name = target.relay.name.clone();
+        log.entry.upstream_model = target
+            .model
+            .clone()
+            .or_else(|| requested.clone())
+            .unwrap_or_default();
+        let mut upstream = match crate::protocol_proxy::open_gateway_image_request(
+            &relay,
+            edits,
+            &request,
+            content_type,
+            user_agent,
+        )
+        .await
+        {
+            Ok(upstream) => upstream,
+            Err(error) => {
+                last_error = format!("{}：{error:#}", target.relay.name);
+                continue;
+            }
+        };
+        if has_more && crate::gateway::images::should_try_next(upstream.status_code) {
+            last_error = format!("{} 返回 {}", target.relay.name, upstream.status_code);
+            continue;
+        }
+        let status = upstream.status();
+        let content_type = if upstream.content_type.is_empty() {
+            JSON.to_string()
+        } else {
+            upstream.content_type.clone()
+        };
+        let mut answer = match upstream.read_body().await {
+            Ok(answer) => answer,
+            // 读答复时断了：和连不上一样，换下一家。
+            Err(error) => {
+                last_error = format!("{}：{error:#}", target.relay.name);
+                continue;
+            }
+        };
+        if upstream.is_success() && gateway.inline_image_urls_for(agent) {
+            // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理。
+            if let Ok(client) =
+                crate::http_client::proxied_client_for_relay(&relay.user_agent, &relay)
+            {
+                answer = crate::gateway::images::inline_image_urls(answer, &client).await;
+            }
+        }
+        log.entry.status_code = upstream.status_code;
+        log.entry.success = upstream.is_success();
+        if upstream.is_success() {
+            log.record_usage_json(&answer);
+        } else {
+            log.entry.error = Some(String::from_utf8_lossy(&answer).chars().take(500).collect());
+        }
+        write_http_response(stream, &status, &content_type, &answer).await?;
+        log_helper_response(
+            if upstream.is_success() {
+                "gateway.image_ok"
+            } else {
+                "gateway.image_upstream_error"
+            },
+            method,
+            path,
+            &status,
+            remote_addr_text,
+        );
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    let message = format!("生图失败：{last_error}");
+    log.record_error("502", message.clone());
+    write_error(stream, agent, 502, &message).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("所选本地服务模型 {0} 已不可用，请重新选择模型")]
+pub(crate) struct RetiredCodexModel(pub String);
+
+/// Grok 等 Responses 客户端：按 Agent 绑定选上游，返回值交给 Codex 代理的输出链路。
+///
+/// 第二项是成功时占着的限速名额：调用方要持有到响应转发完（流式读完、出错或客户端断开）再放掉。
+pub(crate) async fn open_responses_for_agent(
+    agent: &ToolId,
+    request_path: &str,
+    request_body: &str,
+    user_agent: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    live_request_id: Option<&str>,
+    client: Option<&tokio::net::TcpStream>,
+) -> anyhow::Result<(UpstreamProxyResponse, Option<KeySlot>)> {
+    let settings = SettingsStore::default().load().unwrap_or_default();
+    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let mut request: Value = serde_json::from_str(request_body)?;
+    // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
+    let title_model = route::title_model_override(&gateway, agent, &request);
+    let conversation_request = title_model.is_none()
+        && !route::is_codex_title_request(&request)
+        && request["model"] != crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL;
+    if conversation_request {
+        super::subagent_models::prepare(&gateway, agent, &mut request, session_headers).await?;
+    }
+    let model = title_model
+        .as_deref()
+        .unwrap_or_else(|| request.get("model").and_then(Value::as_str).unwrap_or(""));
+    if *agent == ToolId::Codex && conversation_request
+        && let Some(binding) = gateway.active_binding(agent)
+    {
+        let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+        if route::retired_codex_model(&gateway, binding, &slug) || route::is_disabled_group_model(&gateway, &slug) {
+            return Err(RetiredCodexModel(slug).into());
+        }
+    }
+    let conversation = session_headers.session_id.map(str::to_string).or_else(|| {
+        request
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let mut plan = route::resolve_plan_for_request(
+        &gateway,
+        agent,
+        model,
+        conversation.as_deref(),
+        &request,
+    )?;
+    crate::responses_websocket::restrict_plan(&mut plan)?;
+    // 压缩模型（#3142）：压缩请求先改发到绑定里的压缩模型，失败回退原模型；没配置时照原样走。
+    let (outcome, compaction_notes) = super::compaction_model::open(
+        &settings,
+        &gateway,
+        agent,
+        &plan,
+        GatewayRequest {
+            responses_body: request,
+            anthropic: None,
+            user_agent,
+            session_headers,
+            live_request_id,
+            auto_retry: true,
+            is_stream: false,
+            upstream_path: if request_path.ends_with("/responses/compact") {
+                "/responses/compact"
+            } else {
+                "/responses"
+            },
+            client,
+            queue_timeout: key_pool::LIMIT_QUEUE_TIMEOUT,
+        },
+        conversation.as_deref(),
+    )
+    .await?;
+    let trace = outcome.trace;
+    let slot = outcome.slot;
+    match outcome.upstream {
+        GatewayUpstream::Pipeline(mut response) => {
+            let mut merged = response.request_trace.take().unwrap_or_default();
+            merged.model = trace.model;
+            merged.attempts = trace.attempts.max(merged.attempts);
+            // 上游真正发出的时刻在网关这层记的，内层协议代理的痕迹里没有时，带过去：
+            // 否则 Codex（Responses）请求的日志详情里没有「转发前耗时」（#3318）。
+            if merged.attempt_started_at_ms.is_none() {
+                merged.attempt_started_at_ms = trace.attempt_started_at_ms;
+            }
+            if merged.relay_id.is_empty() {
+                merged.relay_id = trace.relay_id;
+                merged.relay_name = trace.relay_name;
+                merged.upstream_model = trace.upstream_model;
+            }
+            // 请求日志标出这次压缩用了哪个模型、有没有回退（只是说明，不算重试）。
+            merged.retry_reasons.extend(compaction_notes);
+            response.request_trace = Some(merged);
+            Ok((response, slot))
+        }
+        GatewayUpstream::Cooling(wait) => Ok((cooling_response(wait, trace), None)),
+        GatewayUpstream::Native(_) => anyhow::bail!("Responses 客户端不会走 Anthropic 原样转发"),
+    }
+}
+
+fn cooling_message(wait: std::time::Duration) -> String {
+    format!(
+        "本地服务的所有上游 Key 都在冷却或熔断中，约 {} 秒后恢复",
+        wait.as_secs().max(1)
+    )
+}
+
+/// 本地回的 429：带上候选循环的 trace，请求日志才看得出本来要发给哪家、哪个模型（#3229）。
+fn cooling_response(
+    wait: std::time::Duration,
+    trace: crate::request_log::RequestTrace,
+) -> UpstreamProxyResponse {
+    UpstreamProxyResponse {
+        status_code: 429,
+        content_type: JSON.to_string(),
+        is_stream: false,
+        wire_api: UpstreamWireApi::Responses,
+        compaction: false,
+        native_compaction_passthrough: false,
+        upstream_reasoning_included: false,
+        buffered_body: Some(
+            serde_json::to_vec(&json!({
+                "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": cooling_message(wait) }
+            }))
+            .unwrap_or_default(),
+        ),
+        stream_prefix: Vec::new(),
+        request_trace: Some(trace),
+        exec_adapted: false,
+        exec_outcome: None,
+        websocket: None,
+        response: None,
+    }
+}
+
+/// 入站协议：Anthropic Messages（Claude Code 等）、OpenAI Chat Completions、Gemini generateContent。
+/// 三种都先转成 Responses 走同一条管道，回来时再转回客户端的格式。
+#[derive(Debug, Clone)]
+enum Dialect {
+    Anthropic,
+    Chat { include_usage: bool },
+    Gemini { model: String, stream: bool },
+}
+
+impl Dialect {
+    fn error_body(&self, status: u16, message: &str) -> Value {
+        match self {
+            Dialect::Anthropic => anthropic_error_body(status, message),
+            Dialect::Chat { .. } => crate::gateway::chat_outbound::chat_error_body(status, message),
+            Dialect::Gemini { .. } => {
+                crate::gateway::gemini_outbound::gemini_error_body(status, message)
+            }
+        }
+    }
+
+    fn to_responses(&self, request: &Value) -> anyhow::Result<Value> {
+        match self {
+            Dialect::Anthropic => anthropic_inbound::anthropic_to_responses(request),
+            Dialect::Chat { .. } => crate::gateway::chat_inbound::chat_to_responses(request),
+            Dialect::Gemini { model, stream } => {
+                crate::gateway::gemini_inbound::gemini_to_responses(model, request, *stream)
+            }
+        }
+    }
+
+    fn estimate_input_tokens(&self, request: &Value) -> u64 {
+        match self {
+            Dialect::Anthropic => anthropic_inbound::estimate_input_tokens(request),
+            Dialect::Chat { .. } => crate::gateway::chat_inbound::estimate_input_tokens(request),
+            Dialect::Gemini { .. } => {
+                crate::gateway::gemini_inbound::estimate_input_tokens(request)
+            }
+        }
+    }
+
+    /// 完整的 Responses 答复 → 客户端格式的完整答复。
+    fn json_reply(&self, responses_json: &Value, model: &str) -> Value {
+        match self {
+            Dialect::Anthropic => responses_json_to_anthropic(responses_json, model),
+            Dialect::Chat { .. } => {
+                crate::gateway::chat_outbound::responses_json_to_chat(responses_json, model)
+            }
+            Dialect::Gemini { .. } => {
+                crate::gateway::gemini_outbound::responses_json_to_gemini(responses_json, model)
+            }
+        }
+    }
+
+    /// 客户端要流式、上游给了整段：把完整答复拆成客户端格式的事件流。
+    fn reply_to_sse(&self, reply: &Value) -> Vec<u8> {
+        match self {
+            Dialect::Anthropic => anthropic_message_to_sse(reply),
+            Dialect::Chat { .. } => crate::gateway::chat_outbound::chat_completion_to_sse(reply),
+            Dialect::Gemini { .. } => crate::gateway::gemini_outbound::gemini_response_to_sse(reply),
+        }
+    }
+
+    fn converter(&self, model: &str, input_estimate: u64) -> StreamConverter {
+        match self {
+            Dialect::Anthropic => {
+                StreamConverter::Anthropic(ResponsesSseToAnthropicSse::new(model, input_estimate))
+            }
+            Dialect::Chat { include_usage } => StreamConverter::Chat(
+                crate::gateway::chat_outbound::ResponsesSseToChatSse::new(model, *include_usage),
+            ),
+            Dialect::Gemini { .. } => StreamConverter::Gemini(
+                crate::gateway::gemini_outbound::ResponsesSseToGeminiSse::new(model),
+            ),
+        }
+    }
+}
+
+/// Responses SSE → 客户端格式的增量转换器。
+enum StreamConverter {
+    Anthropic(ResponsesSseToAnthropicSse),
+    Chat(crate::gateway::chat_outbound::ResponsesSseToChatSse),
+    Gemini(crate::gateway::gemini_outbound::ResponsesSseToGeminiSse),
+}
+
+impl StreamConverter {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        match self {
+            StreamConverter::Anthropic(inner) => inner.push_bytes(bytes),
+            StreamConverter::Chat(inner) => inner.push_bytes(bytes),
+            StreamConverter::Gemini(inner) => inner.push_bytes(bytes),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        match self {
+            StreamConverter::Anthropic(inner) => inner.finish(),
+            StreamConverter::Chat(inner) => inner.finish(),
+            StreamConverter::Gemini(inner) => inner.finish(),
+        }
+    }
+
+    fn failure(&self) -> Option<&str> {
+        match self {
+            StreamConverter::Anthropic(inner) => inner.failure(),
+            StreamConverter::Chat(inner) => inner.failure(),
+            StreamConverter::Gemini(inner) => inner.failure(),
+        }
+    }
+
+    fn usage(&self) -> Option<crate::request_log::RequestUsage> {
+        match self {
+            StreamConverter::Anthropic(inner) => inner.usage(),
+            StreamConverter::Chat(inner) => inner.usage(),
+            StreamConverter::Gemini(inner) => inner.usage(),
+        }
+    }
+}
+
+async fn write_dialect_error(
+    stream: &mut tokio::net::TcpStream,
+    dialect: &Dialect,
+    status: u16,
+    message: &str,
+) -> anyhow::Result<()> {
+    write_http_response(
+        stream,
+        &crate::protocol_proxy::http_status_line(status),
+        JSON,
+        &serde_json::to_vec(&dialect.error_body(status, message))?,
+    )
+    .await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// 写出客户端格式的 SSE：Responses SSE 先过转换器，再落到 TCP 连接。
+struct DialectSink<'a> {
+    inner: &'a mut tokio::net::TcpStream,
+    converter: StreamConverter,
+}
+
+impl SseSink for DialectSink<'_> {
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let converted = self.converter.push_bytes(bytes);
+        if converted.is_empty() {
+            return Ok(());
+        }
+        self.inner.write_all(&converted).await
+    }
+}
+
+async fn write_stream_headers(stream: &mut tokio::net::TcpStream) -> anyhow::Result<()> {
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(response.as_bytes()).await?;
+    Ok(())
+}
+
+async fn write_with_retry_after(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    retry_after: Option<&str>,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        crate::protocol_proxy::http_status_line(status),
+        body.len()
+    );
+    if let Some(retry_after) = retry_after.map(str::trim).filter(|value| !value.is_empty()) {
+        head.push_str(&format!("Retry-After: {retry_after}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    Ok(())
+}
+
+/// Gemini 入口：`/v1beta/models/<模型>:generateContent`、`:streamGenerateContent`、`:countTokens`。
+#[allow(clippy::too_many_arguments)]
+async fn handle_gemini(
+    stream: &mut tokio::net::TcpStream,
+    gateway: &GatewaySettings,
+    agent: ToolId,
+    (model, action): (String, crate::gateway::gemini_inbound::GeminiAction),
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    remote_addr_text: Option<String>,
+) -> anyhow::Result<()> {
+    use crate::gateway::gemini_inbound::GeminiAction;
+    let dialect = Dialect::Gemini {
+        model: model.clone(),
+        stream: matches!(action, GeminiAction::StreamGenerate),
+    };
+    if method != "POST" {
+        return write_dialect_error(stream, &dialect, 405, "只支持 POST").await;
+    }
+    if matches!(action, GeminiAction::CountTokens) {
+        // 本地粗估，不发上游。
+        let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let total = crate::gateway::gemini_inbound::estimate_input_tokens(&request);
+        let reply = json!({ "totalTokens": total });
+        write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&reply)?).await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    handle_claude_messages(
+        stream,
+        gateway,
+        agent,
+        dialect,
+        method,
+        path,
+        headers,
+        body,
+        remote_addr_text,
+    )
+    .await
+}
+
+/// Gemini 格式的模型列表。
+async fn handle_gemini_models(
+    stream: &mut tokio::net::TcpStream,
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+) -> anyhow::Result<()> {
+    let models = exposed_models(gateway, agent);
+    let body = json!({
+        "models": models.iter().map(|model| json!({
+            "name": format!("models/{model}"),
+            "displayName": route::model_display_name(gateway, model),
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+        })).collect::<Vec<_>>(),
+    });
+    write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&body)?).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// 对话入口：Claude Code 与通用 Agent 的 Anthropic Messages、通用 Agent 的 Chat Completions 和 Gemini。
+#[allow(clippy::too_many_arguments)]
+async fn handle_claude_messages(
+    stream: &mut tokio::net::TcpStream,
+    gateway: &GatewaySettings,
+    agent: ToolId,
+    dialect: Dialect,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    remote_addr_text: Option<String>,
+) -> anyhow::Result<()> {
+    let request_text = match decode_protocol_proxy_request_body(
+        body,
+        header_value_from_headers(headers, "content-encoding").as_deref(),
+    ) {
+        Ok(text) => text,
+        Err(error) => return write_dialect_error(stream, &dialect, 400, &error.to_string()).await,
+    };
+    let request: Value = match serde_json::from_str(&request_text) {
+        Ok(value) => value,
+        Err(error) => {
+            return write_dialect_error(
+                stream,
+                &dialect,
+                400,
+                &format!("请求体不是有效的 JSON：{error}"),
+            )
+            .await;
+        }
+    };
+    // Gemini 的模型名和是否流式在路径里，不在请求体里。
+    let (client_model, wants_stream) = match &dialect {
+        Dialect::Gemini { model, stream } => (model.clone(), *stream),
+        _ => (
+            request
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            request
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
+    };
+    let mut dialect = dialect;
+    if let Dialect::Chat { include_usage } = &mut dialect {
+        *include_usage = request
+            .pointer("/stream_options/include_usage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    let session = header_value_from_headers(headers, "x-claude-code-session-id")
+        .or_else(|| header_value_from_headers(headers, "session_id"))
+        .or_else(|| header_value_from_headers(headers, "x-session-id"))
+        .or_else(|| {
+            request
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let user_agent = header_value_from_headers(headers, "user-agent");
+    let beta = header_value_from_headers(headers, "anthropic-beta");
+    let settings = SettingsStore::default().load().unwrap_or_default();
+
+    let mut request_log = ProxyRequestLog::begin(
+        method,
+        path,
+        Some(&json!({ "model": client_model })),
+        session.clone(),
+    );
+    request_log.set_agent(&agent);
+    let live_request_id = request_log.entry.id.clone();
+
+    let plan = match route::resolve_plan_for_request(
+        gateway,
+        &agent,
+        &client_model,
+        session.as_deref(),
+        &request,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let message = crate::protocol_proxy::error_chain(&error);
+            request_log.record_error("503 Service Unavailable", message.clone());
+            return write_dialect_error(stream, &dialect, 503, &message).await;
+        }
+    };
+    let responses_body = match dialect.to_responses(&request) {
+        Ok(body) => body,
+        Err(error) => {
+            let message = error.to_string();
+            request_log.record_error("400 Bad Request", message.clone());
+            return write_dialect_error(stream, &dialect, 400, &message).await;
+        }
+    };
+    let input_estimate = dialect.estimate_input_tokens(&request);
+    let outcome = pipeline::open(
+        &settings,
+        &plan,
+        GatewayRequest {
+            responses_body: responses_body.clone(),
+            // 只有 Anthropic 入站能原样转发给 Anthropic 上游。
+            anthropic: matches!(dialect, Dialect::Anthropic).then_some(AnthropicPassthrough {
+                body: &request,
+                beta: beta.as_deref(),
+            }),
+            user_agent: user_agent.as_deref(),
+            session_headers: ProxySessionHeaders {
+                session_id: session.as_deref(),
+                thread_id: None,
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: Some(live_request_id.as_str()),
+            // 「请求避震」对新旧两套同时生效（只在用户打开时起作用）。
+            auto_retry: true,
+            is_stream: wants_stream,
+            upstream_path: "/responses",
+            client: Some(&*stream),
+            queue_timeout: key_pool::LIMIT_QUEUE_TIMEOUT,
+        },
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let message = crate::protocol_proxy::error_chain(&error);
+            let status = if is_client_rejection(&error) {
+                400
+            } else if error.downcast_ref::<pipeline::LocalRateLimited>().is_some() {
+                // 本地限速排队超时：不是上游坏了，按限流回给客户端。
+                429
+            } else {
+                502
+            };
+            request_log.record_error(
+                &crate::protocol_proxy::http_status_line(status),
+                message.clone(),
+            );
+            log_helper_response(
+                "gateway.claude_failed",
+                method,
+                path,
+                &status.to_string(),
+                remote_addr_text,
+            );
+            return write_dialect_error(stream, &dialect, status, &message).await;
+        }
+    };
+    let trace = outcome.trace;
+    // 持有到响应转发完：路由页据此显示「正在回答」。
+    let _busy = outcome.busy;
+    // 限速名额同样持有到响应转发完（流式读完、出错或客户端断开时随函数返回释放）。
+    let _slot = outcome.slot;
+    match outcome.upstream {
+        GatewayUpstream::Cooling(wait) => {
+            request_log.record_trace(&trace, 429, false);
+            request_log.record_error("429 Too Many Requests", cooling_message(wait));
+            let body = serde_json::to_vec(&dialect.error_body(429, &cooling_message(wait)))?;
+            write_with_retry_after(
+                stream,
+                429,
+                JSON,
+                Some(&wait.as_secs().max(1).to_string()),
+                &body,
+            )
+            .await?;
+            stream.shutdown().await?;
+            Ok(())
+        }
+        GatewayUpstream::Native(response) => {
+            write_native(
+                stream,
+                &mut request_log,
+                &trace,
+                response,
+                wants_stream,
+                remote_addr_text.as_deref(),
+            )
+            .await
+        }
+        GatewayUpstream::Pipeline(mut response) => {
+            request_log.record_trace(&trace, response.status_code, wants_stream);
+            if !response.is_success() {
+                let content_type = response.content_type.clone();
+                let body = response.read_body().await.unwrap_or_default();
+                let (message, _, _, _) = crate::protocol_proxy::upstream_error_parts(
+                    response.status_code,
+                    &content_type,
+                    &body,
+                );
+                request_log.record_error(&response.status(), message.clone());
+                let body = serde_json::to_vec(&dialect.error_body(response.status_code, &message))?;
+                write_http_response(stream, &response.status(), JSON, &body).await?;
+                stream.shutdown().await?;
+                return Ok(());
+            }
+            let upstream_json = response.content_type.to_ascii_lowercase().contains("json");
+            if wants_stream && upstream_json {
+                // 上游没理会 stream:true、回了整段 JSON：转成完整消息后再拆成事件流。
+                let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body).await {
+                    Ok(json) => json,
+                    Err(error) => {
+                        return write_bad_upstream(
+                            stream,
+                            &dialect,
+                            &mut request_log,
+                            &error,
+                            remote_addr_text.as_deref(),
+                        )
+                        .await;
+                    }
+                };
+                request_log.record_stream(None, usage, None);
+                let message = dialect.json_reply(&responses_json, &client_model);
+                write_stream_headers(stream).await?;
+                stream.write_all(&dialect.reply_to_sse(&message)).await?;
+                stream.shutdown().await?;
+                return Ok(());
+            }
+            if wants_stream {
+                write_stream_headers(stream).await?;
+                let mut sink = DialectSink {
+                    inner: stream,
+                    converter: dialect.converter(&client_model, input_estimate),
+                };
+                let mut explicit_chat_zero = false;
+                // 转发层看到的失败原因（例如读流出错的原文），和转换器给客户端的那条分开记。
+                let mut upstream_failure = None;
+                let mut upstream_detail = None;
+                {
+                    // 拓展的网关响应流中间件看到的是 Responses 事件，转换成客户端格式之前生效。
+                    let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
+                    if let Some(body) = response.buffered_body.take() {
+                        filtered.send(&body).await?;
+                    } else {
+                        let prefix = std::mem::take(&mut response.stream_prefix);
+                        let wire_api = response.wire_api;
+                        let (failure, upstream_usage, detail, first_output_at_ms) =
+                            forward_protocol_proxy_stream(
+                                &mut filtered,
+                                &prefix,
+                                response.take_response()?,
+                                wire_api,
+                                Some(&responses_body),
+                                session.as_deref(),
+                            )
+                            .await?;
+                        upstream_failure = failure;
+                        upstream_detail = detail;
+                        explicit_chat_zero = filtered.is_unmodified()
+                            && wire_api == UpstreamWireApi::ChatCompletions
+                            && upstream_usage.is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
+                        if let Some(first_output_at_ms) = first_output_at_ms {
+                            request_log.mark_first_token_at(first_output_at_ms);
+                        }
+                    }
+                    filtered.finish().await?;
+                }
+                let tail = sink.converter.finish();
+                if !tail.is_empty() {
+                    sink.inner.write_all(&tail).await?;
+                }
+                let failure = sink.converter.failure().map(str::to_string);
+                let mut usage = sink.converter.usage();
+                if let Some(usage) = usage.as_mut()
+                    && explicit_chat_zero && usage.cached_tokens == 0
+                {
+                    usage.cached_tokens_known = true;
+                }
+                request_log.record_stream(
+                    failure.as_deref(),
+                    usage,
+                    failure.clone(),
+                );
+                if let Some(error) = failure.as_deref().or(upstream_failure.as_deref()) {
+                    log_gateway_failure(
+                        "gateway.claude_stream_failed",
+                        &request_log,
+                        error,
+                        upstream_failure.as_deref(),
+                        upstream_detail.as_deref(),
+                        remote_addr_text.as_deref(),
+                    );
+                }
+                stream.shutdown().await?;
+                return Ok(());
+            }
+            let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body).await {
+                Ok(json) => json,
+                Err(error) => {
+                    return write_bad_upstream(
+                        stream,
+                        &dialect,
+                        &mut request_log,
+                        &error,
+                        remote_addr_text.as_deref(),
+                    )
+                    .await;
+                }
+            };
+            request_log.record_stream(None, usage, None);
+            let message = dialect.json_reply(&responses_json, &client_model);
+            write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&message)?).await?;
+            stream.shutdown().await?;
+            Ok(())
+        }
+    }
+}
+
+/// 读完上游的整段答复并转成 Responses JSON。
+async fn read_pipeline_json(
+    response: &mut crate::protocol_proxy::UpstreamProxyResponse,
+    responses_body: &Value,
+) -> anyhow::Result<(Value, Option<crate::request_log::RequestUsage>)> {
+    let body = response.read_body().await?;
+    non_stream_body_to_responses(response.wire_api, &body, Some(responses_body))
+}
+
+/// 上游答了 200 但读不出来或不是预期的格式（例如一段 HTML）：给客户端回 502 和原因，
+/// 请求日志记成失败，而不是直接断开连接、日志里还是 200。
+async fn write_bad_upstream(
+    stream: &mut tokio::net::TcpStream,
+    dialect: &Dialect,
+    request_log: &mut ProxyRequestLog,
+    error: &anyhow::Error,
+    remote_addr_text: Option<&str>,
+) -> anyhow::Result<()> {
+    let message = format!("上游答复无法解析：{error:#}");
+    request_log.record_error("502 Bad Gateway", message.clone());
+    log_gateway_failure(
+        "gateway.claude_bad_upstream",
+        request_log,
+        &message,
+        None,
+        None,
+        remote_addr_text,
+    );
+    let body = serde_json::to_vec(&dialect.error_body(502, &message))?;
+    write_http_response(stream, "502 Bad Gateway", JSON, &body).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+fn is_client_rejection(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::protocol_proxy::UnsupportedInputFile>()
+        .is_some()
+        || error
+            .downcast_ref::<crate::protocol_proxy::UnsupportedNativeWebSearch>()
+            .is_some()
+        || error
+            .downcast_ref::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
+            .is_some()
+}
+
+/// Anthropic 上游原样转发：失败响应体本来就是 Anthropic 格式，原样回给客户端。
+async fn write_native(
+    stream: &mut tokio::net::TcpStream,
+    request_log: &mut ProxyRequestLog,
+    trace: &crate::request_log::RequestTrace,
+    mut response: NativeAnthropicResponse,
+    wants_stream: bool,
+    remote_addr_text: Option<&str>,
+) -> anyhow::Result<()> {
+    request_log.record_trace(trace, response.status_code, response.is_stream);
+    if let Some(body) = response.buffered_body.take() {
+        if !(200..300).contains(&response.status_code) {
+            let (message, _, _, _) = crate::protocol_proxy::upstream_error_parts(
+                response.status_code,
+                &response.content_type,
+                &body,
+            );
+            request_log.record_error(
+                &crate::protocol_proxy::http_status_line(response.status_code),
+                message,
+            );
+        }
+        write_with_retry_after(
+            stream,
+            response.status_code,
+            &response.content_type,
+            response.retry_after.as_deref(),
+            &body,
+        )
+        .await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    let Some(upstream) = response.response.take() else {
+        anyhow::bail!("缺少上游响应");
+    };
+    if !response.is_stream {
+        let body = upstream.bytes().await?;
+        request_log.record_usage_json(&body);
+        request_log.record_stream(None, anthropic_usage(&body), None);
+        // 客户端要流式、上游没理会 stream:true 回了整段 JSON：拆成事件流再给，Claude Code 只认流。
+        if wants_stream
+            && let Ok(message) = serde_json::from_slice::<Value>(&body)
+            && message.get("type").and_then(Value::as_str) == Some("message")
+        {
+            write_stream_headers(stream).await?;
+            stream.write_all(&anthropic_message_to_sse(&message)).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+        write_http_response(stream, "200 OK", &response.content_type, &body).await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    write_stream_headers(stream).await?;
+    let mut observer = AnthropicSseObserver::default();
+    let mut chunks = upstream.bytes_stream();
+    let mut failure = None;
+    use futures_util::StreamExt;
+    while let Some(next) = tokio::select! {
+        chunk = chunks.next() => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
+        _ = tokio::time::sleep(crate::launcher::UPSTREAM_STREAM_IDLE) => {
+            Some(Err(format!(
+                "上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发",
+                crate::launcher::UPSTREAM_STREAM_IDLE.as_secs()
+            )))
+        }
+        // 客户端已经断开：别再等上游，否则这次请求的 future 挂住不结束，
+        // InFlight 标记和本地限速名额一起泄漏（#3265）。
+        _ = pipeline::client_gone(Some(&*stream)) => None,
+    } {
+        match next {
+            Ok(bytes) => {
+                if !bytes.is_empty() {
+                    if !observer.started {
+                        observer.started = true;
+                        request_log.mark_first_token_at(current_time_ms());
+                    }
+                    observer.push(&bytes);
+                    stream.write_all(&bytes).await?;
+                }
+            }
+            Err(reason) => {
+                failure = Some(reason);
+                break;
+            }
+        }
+    }
+    if failure.is_none() && !observer.stopped {
+        failure = Some("上游在 message_stop 之前结束了响应流".to_string());
+    }
+    request_log.record_stream(failure.as_deref(), observer.usage(), failure.clone());
+    if let Some(error) = failure.as_deref() {
+        log_gateway_failure(
+            "gateway.claude_stream_failed",
+            request_log,
+            error,
+            None,
+            None,
+            remote_addr_text,
+        );
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// 网关转发失败时写一条诊断日志（#3164）。
+///
+/// 这些失败原因原来只进请求日志，诊断日志里查不到，用户导出诊断日志排查时就缺了这一环。
+/// 字段对齐 Codex 代理的 `helper.protocol_proxy_stream_failed`，再带上路由（供应商、上游模型、
+/// 协议），方便判断是哪家上游掐断的。不带 Key / token；账号类供应商的名字里带邮箱，
+/// 和 `gateway.upstream_failed` 一样只留打码后的。
+fn log_gateway_failure(
+    event: &str,
+    request_log: &ProxyRequestLog,
+    error: &str,
+    upstream_error: Option<&str>,
+    detail: Option<&str>,
+    remote_addr_text: Option<&str>,
+) {
+    let entry = &request_log.entry;
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        event,
+        json!({
+            "method": entry.method,
+            "path": entry.path,
+            "status": crate::protocol_proxy::http_status_line(entry.status_code),
+            "stream": entry.stream,
+            "agent": entry.agent,
+            "relayId": entry.relay_id,
+            "relayName": crate::gateway::accounts::mask_account_name(&entry.relay_name),
+            "model": entry.model,
+            "upstreamModel": entry.upstream_model,
+            "wireApi": entry.wire_api,
+            "error": error,
+            "upstreamError": upstream_error,
+            "detail": detail,
+            "remote_addr": remote_addr_text,
+        }),
+    );
+}
+
+/// 非流式 Anthropic 响应里的 usage。
+fn anthropic_usage(body: &[u8]) -> Option<crate::request_log::RequestUsage> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let usage = value.get("usage")?;
+    let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let cached = number("cache_read_input_tokens");
+    Some(crate::request_log::RequestUsage {
+        input_tokens: number("input_tokens") + cached + number("cache_creation_input_tokens"),
+        output_tokens: number("output_tokens"),
+        cached_tokens: cached,
+        cached_tokens_known: usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .is_some(),
+        reasoning_tokens: 0,
+    })
+}
+
+/// 旁路观察原样转发的 Anthropic 事件流：只取 usage 和是否收到 message_stop。
+#[derive(Default)]
+struct AnthropicSseObserver {
+    buffer: String,
+    started: bool,
+    stopped: bool,
+    input_tokens: u64,
+    cached_tokens: u64,
+    cached_tokens_known: bool,
+    output_tokens: u64,
+}
+
+impl AnthropicSseObserver {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buffer.push_str(&String::from_utf8_lossy(bytes));
+        // 有的上游用 CRLF 分隔事件；缓冲里只留着没切完的尾巴，统一换成 LF 再切。
+        if self.buffer.contains('\r') {
+            self.buffer = self.buffer.replace("\r\n", "\n");
+        }
+        while let Some(index) = self.buffer.find("\n\n") {
+            let block = self.buffer[..index].to_string();
+            self.buffer.drain(..index + 2);
+            let Some(data) = block.lines().find_map(|line| line.strip_prefix("data:")) else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+                continue;
+            };
+            let usage = match event.get("type").and_then(Value::as_str) {
+                Some("message_start") => event.pointer("/message/usage"),
+                Some("message_delta") => event.get("usage"),
+                Some("message_stop") => {
+                    self.stopped = true;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(usage) = usage {
+                let number = |key: &str| usage.get(key).and_then(Value::as_u64);
+                if let Some(input) = number("input_tokens") {
+                    self.input_tokens = input
+                        + number("cache_read_input_tokens").unwrap_or(0)
+                        + number("cache_creation_input_tokens").unwrap_or(0);
+                }
+                if let Some(cached) = number("cache_read_input_tokens") {
+                    self.cached_tokens = cached;
+                    self.cached_tokens_known = true;
+                }
+                if let Some(output) = number("output_tokens") {
+                    self.output_tokens = output;
+                }
+            }
+        }
+    }
+
+    fn usage(&self) -> Option<crate::request_log::RequestUsage> {
+        (self.input_tokens > 0 || self.output_tokens > 0).then(|| {
+            crate::request_log::RequestUsage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cached_tokens: self.cached_tokens,
+                cached_tokens_known: self.cached_tokens_known,
+                reasoning_tokens: 0,
+            }
+        })
+    }
+}
+
+/// count_tokens：第一个候选是 Anthropic 上游时原样问它，否则本地估算。
+async fn handle_claude_count_tokens(
+    stream: &mut tokio::net::TcpStream,
+    gateway: &GatewaySettings,
+    headers: &str,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    let agent = ToolId::Claude;
+    let mut request: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(error) => {
+            return write_error(
+                stream,
+                &agent,
+                400,
+                &format!("请求体不是有效的 JSON：{error}"),
+            )
+            .await;
+        }
+    };
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // 只是数 token，不真正发请求：用预览，别推进模型组轮换和 Key 轮询的进度。
+    if let Ok(plan) = route::preview_plan_for_request(gateway, &agent, &model, None, &request)
+        && let Some(candidate) = plan.candidates.first()
+        && candidate.relay.protocol == crate::settings::RelayProtocol::AnthropicMessages
+    {
+        request["model"] = Value::String(candidate.upstream_model.clone());
+        anthropic_inbound::sanitize_for_native_anthropic(&mut request);
+        let relay = &candidate.relay;
+        let endpoint = format!(
+            "{}/count_tokens",
+            crate::anthropic_bridge::anthropic_messages_url(relay.base_url.trim())
+        );
+        let user_agent = header_value_from_headers(headers, "user-agent").unwrap_or_default();
+        if let Ok(client) = crate::http_client::proxied_client_for_relay(&user_agent, &relay) {
+            let mut builder = client.post(&endpoint).json(&request);
+            builder = crate::relay_headers::apply_for_protocol(builder, relay);
+            if let Some(beta) = header_value_from_headers(headers, "anthropic-beta") {
+                builder = builder.header("anthropic-beta", beta);
+            }
+            if let Ok(response) = crate::protocol_proxy::send_upstream_request(builder).await
+                && response.status().is_success()
+                && let Ok(bytes) = response.bytes().await
+            {
+                write_http_response(stream, "200 OK", JSON, &bytes).await?;
+                stream.shutdown().await?;
+                return Ok(());
+            }
+        }
+    }
+    let estimate = anthropic_inbound::estimate_input_tokens(&request);
+    let body = serde_json::to_vec(&json!({ "input_tokens": estimate }))?;
+    write_http_response(stream, "200 OK", JSON, &body).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+async fn handle_models(
+    stream: &mut tokio::net::TcpStream,
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+) -> anyhow::Result<()> {
+    let models = exposed_models(gateway, agent);
+    let body = match agent {
+        ToolId::Claude => json!({
+            "data": models.iter().map(|model| json!({
+                "type": "model",
+                "id": model,
+                "display_name": route::model_display_name(gateway, model),
+                "created_at": "2026-01-01T00:00:00Z"
+            })).collect::<Vec<_>>(),
+            "has_more": false,
+            "first_id": models.first(),
+            "last_id": models.last()
+        }),
+        // Claude Desktop 只列 Claude 名字的模型：非 Claude 模型换成数字别名，真实名字放进 display_name。
+        // 有思考档位的用 mythos-gw- 别名，Desktop 才给它出思考等级菜单。
+        ToolId::Unknown(id) if id == agents::catalog_apps::CLAUDE_DESKTOP.id => {
+            let binding = gateway.binding(agent);
+            let rows: Vec<Value> = models
+                .iter()
+                .map(|model| {
+                    let has_effort = binding.is_some_and(|binding| {
+                        !route::model_entry_reasoning_levels(gateway, binding, model).is_empty()
+                    });
+                    let id = route::claude_desktop_alias(model, has_effort);
+                    let mut row = json!({
+                        "id": id,
+                        "object": "model",
+                        "type": "model",
+                        "display_name": route::model_display_name(gateway, model),
+                        "created": 0,
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "owned_by": "codex-plus"
+                    });
+                    if id != *model {
+                        row["description"] = json!("经 Codex++ 本地服务转发");
+                    }
+                    // #3107：报真实窗口；Desktop 只按 supports_1m 区分 200k / 1M，不到 1M 显式写 false。
+                    if let Some((window, supports_1m)) = binding
+                        .and_then(|binding| route::claude_desktop_window(gateway, binding, model))
+                    {
+                        row["max_input_tokens"] = json!(window);
+                        row["supports_1m"] = json!(supports_1m);
+                    }
+                    row
+                })
+                .collect();
+            json!({
+                "object": "list",
+                "first_id": rows.first().map(|row| row["id"].clone()),
+                "last_id": rows.last().map(|row| row["id"].clone()),
+                "data": rows,
+                "has_more": false
+            })
+        }
+        // 通用 Agent 不知道用哪种协议来问：一份同时符合 OpenAI 与 Anthropic 格式的列表。
+        ToolId::Unknown(_) => json!({
+            "object": "list",
+            "data": models.iter().map(|model| {
+                let mut row = json!({
+                    "id": model,
+                    "object": "model",
+                    "type": "model",
+                    "display_name": route::model_display_name(gateway, model),
+                    "created": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "owned_by": "codex-plus"
+                });
+                // 上游同步来的输入 / 输出模态：DSH 的模型发现只认这个字段，缺了就当纯文本
+                //（识图模型也会发不了图）。没同步过就整段不写，输出与改动前一致。
+                if let Some(architecture) = model_architecture(gateway, agent, model) {
+                    row["architecture"] = architecture;
+                }
+                row
+            }).collect::<Vec<_>>(),
+            "has_more": false,
+            "first_id": models.first(),
+            "last_id": models.last()
+        }),
+        _ => json!({
+            "object": "list",
+            "data": models.iter().map(|model| json!({
+                "id": model,
+                "object": "model",
+                "created": 0,
+                "owned_by": "codex-plus"
+            })).collect::<Vec<_>>()
+        }),
+    };
+    write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&body)?).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// 模型声明过的输入 / 输出模态（从上游 `/models` 同步来的），给模型列表的 `architecture` 用。
+fn model_architecture(gateway: &GatewaySettings, agent: &ToolId, model: &str) -> Option<Value> {
+    let binding = gateway.binding(agent)?;
+    for (relay, upstream) in route::model_entry_members(gateway, binding, model) {
+        let Some(provider) = gateway
+            .providers
+            .iter()
+            .find(|provider| provider.relay.id == relay.id)
+        else {
+            continue;
+        };
+        let key = crate::model_suffix::parse_model_suffix(upstream.trim())
+            .0
+            .to_ascii_lowercase();
+        if let Some(modalities) = provider.upstream_meta.modalities.get(&key) {
+            return Some(json!({
+                "input_modalities": modalities.input,
+                "output_modalities": modalities.output,
+            }));
+        }
+    }
+    None
+}
+
+/// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
+pub fn exposed_models(gateway: &GatewaySettings, agent: &ToolId) -> Vec<String> {
+    gateway
+        .binding(agent)
+        .map(|binding| {
+            if *agent == ToolId::Codex {
+                route::codex_binding_models(gateway, binding)
+            } else {
+                route::binding_exposed_models(gateway, binding)
+            }
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::store::{AgentBinding, GatewayGroup, GroupMember};
+    use tokio::io::AsyncReadExt;
+
+    async fn models_response(gateway: &GatewaySettings, agent: &ToolId, gemini: bool) -> Value {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        if gemini {
+            handle_gemini_models(&mut server, gateway, agent)
+                .await
+                .unwrap();
+        } else {
+            handle_models(&mut server, gateway, agent).await.unwrap();
+        }
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn models_list_reports_upstream_modalities_when_synced() {
+        use crate::gateway::store::{GatewayProvider, SyncedModalities};
+        use crate::settings::RelayProfile;
+
+        let mut gateway = GatewaySettings::default();
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "ofox".to_string(),
+                model_list: "gpt-5.5\nglm-5.2".to_string(),
+                ..RelayProfile::default()
+            },
+            "manual",
+        );
+        provider.upstream_meta.modalities.insert(
+            "gpt-5.5".to_string(),
+            SyncedModalities {
+                input: vec!["text".to_string(), "image".to_string()],
+                output: vec!["text".to_string()],
+            },
+        );
+        gateway.providers.push(provider);
+        gateway.bindings.insert(
+            "dsh".to_string(),
+            AgentBinding {
+                enabled: true,
+                ..AgentBinding::default()
+            },
+        );
+
+        let body = models_response(&gateway, &ToolId::Unknown("dsh".to_string()), false).await;
+        let rows = body["data"].as_array().unwrap();
+        let gpt = rows
+            .iter()
+            .find(|row| row["id"] == "gpt-5.5")
+            .expect("gpt-5.5 应在模型列表里");
+        assert_eq!(
+            gpt["architecture"]["input_modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(gpt["architecture"]["output_modalities"], json!(["text"]));
+        let glm = rows
+            .iter()
+            .find(|row| row["id"] == "glm-5.2")
+            .expect("glm-5.2 应在模型列表里");
+        assert!(
+            glm.get("architecture").is_none(),
+            "没同步过模态的模型不带 architecture"
+        );
+    }
+
+    #[tokio::test]
+    async fn renamed_groups_refresh_all_model_list_display_fields_without_changing_ids() {
+        let mut gateway = GatewaySettings::default();
+        for id in ["聚合供应商-1", "second"] {
+            gateway.groups.push(GatewayGroup {
+                id: id.to_string(),
+                name: id.to_string(),
+                members: vec![GroupMember {
+                    model: "gpt-6.1-sol".to_string(),
+                    weight: 1,
+                }],
+                ..GatewayGroup::default()
+            });
+        }
+        for id in ["claude", "claude-desktop", "opencode", "gemini-cli"] {
+            gateway.bindings.insert(
+                id.to_string(),
+                AgentBinding {
+                    model: "gpt-6.1-sol".to_string(),
+                    ..AgentBinding::default()
+                },
+            );
+        }
+        for names in [
+            ["6.1 Sol", "工作组"],
+            ["日常编码", "备用 Sol"],
+            ["Sol again", "另一个组"],
+        ] {
+            for (group, name) in gateway.groups.iter_mut().zip(names) {
+                group.name = name.to_string();
+            }
+            for agent in [
+                ToolId::Claude,
+                ToolId::Unknown("claude-desktop".to_string()),
+                ToolId::Unknown("opencode".to_string()),
+                ToolId::Unknown("gemini-cli".to_string()),
+            ] {
+                let gemini = agent.as_str() == "gemini-cli";
+                let response = models_response(&gateway, &agent, gemini).await;
+                let rows = response[if gemini { "models" } else { "data" }]
+                    .as_array()
+                    .unwrap();
+                for (model, name) in [
+                    ("gpt-6.1-sol".to_string(), "gpt-6.1-sol"),
+                    (gateway.groups[0].model_id(), names[0]),
+                    (gateway.groups[1].model_id(), names[1]),
+                ] {
+                    let id = if gemini {
+                        format!("models/{model}")
+                    } else if agent.as_str() == "claude-desktop" {
+                        route::claude_desktop_alias(&model, false)
+                    } else {
+                        model
+                    };
+                    let row = rows
+                        .iter()
+                        .find(|row| row[if gemini { "name" } else { "id" }] == id)
+                        .unwrap();
+                    assert_eq!(
+                        row[if gemini {
+                            "displayName"
+                        } else {
+                            "display_name"
+                        }],
+                        name
+                    );
+                }
+            }
+        }
+    }
+
+    /// #3107：Claude Desktop 的模型列表按池里配置的窗口报 `max_input_tokens`，到 1M 才 `supports_1m: true`；
+    /// id 保持原别名不加 `[1m]` 后缀，没配窗口的模型两个字段都不写。
+    #[tokio::test]
+    async fn claude_desktop_models_declare_window_and_1m_only_from_one_million() {
+        let relay = crate::settings::RelayProfile {
+            id: "up".to_string(),
+            name: "up".to_string(),
+            relay_mode: crate::settings::RelayMode::PureApi,
+            base_url: "https://up.test/v1".to_string(),
+            api_key: "sk-up".to_string(),
+            model_list: "kimi-k3\nglm-5.3\nplain-model".to_string(),
+            ..Default::default()
+        };
+        let mut provider: crate::gateway::store::GatewayProvider =
+            serde_json::from_value(json!({ "relay": relay })).unwrap();
+        provider.model_windows.insert("kimi-k3".into(), 1_000_000);
+        provider.model_windows.insert("glm-5.3".into(), 400_000);
+        let mut gateway = GatewaySettings {
+            providers: vec![provider],
+            ..GatewaySettings::default()
+        };
+        gateway.bindings.insert(
+            "claude-desktop".to_string(),
+            AgentBinding {
+                enabled: true,
+                model: "kimi-k3".to_string(),
+                ..AgentBinding::default()
+            },
+        );
+        let agent = ToolId::Unknown("claude-desktop".to_string());
+        let response = models_response(&gateway, &agent, false).await;
+        let rows = response["data"].as_array().unwrap();
+        let row = |model: &str| {
+            rows.iter()
+                .find(|row| row["display_name"] == model)
+                .unwrap_or_else(|| panic!("{model}: {rows:?}"))
+        };
+
+        let kimi = row("kimi-k3");
+        assert!(!kimi["id"].as_str().unwrap().contains('['), "{kimi}");
+        assert_eq!(kimi["max_input_tokens"], 1_000_000);
+        assert_eq!(kimi["supports_1m"], true);
+
+        let glm = row("glm-5.3");
+        assert!(!glm["id"].as_str().unwrap().contains('['), "{glm}");
+        assert_eq!(glm["max_input_tokens"], 400_000);
+        assert_eq!(glm["supports_1m"], false);
+
+        let plain = row("plain-model");
+        assert!(plain.get("max_input_tokens").is_none(), "{plain}");
+        assert!(plain.get("supports_1m").is_none(), "{plain}");
+
+        // 选了 1M 选项后发回来的 `<别名>[1m]` 仍还原成原模型。
+        let binding = gateway.binding(&agent).unwrap();
+        let id = format!("{}[1m]", kimi["id"].as_str().unwrap());
+        assert_eq!(
+            route::effective_model(&gateway, binding, "glm-5.3", &id),
+            "kimi-k3"
+        );
+    }
+
+    #[test]
+    fn gateway_paths_split_into_agent_and_tail() {
+        assert_eq!(
+            split_gateway_path("/gw/claude/v1/messages"),
+            Some((ToolId::Claude, "/messages".to_string()))
+        );
+        assert_eq!(
+            split_gateway_path("/gw/claude/messages/count_tokens"),
+            Some((ToolId::Claude, "/messages/count_tokens".to_string()))
+        );
+        assert_eq!(
+            split_gateway_path("/gw/grok/v1/responses"),
+            Some((ToolId::Grok, "/responses".to_string()))
+        );
+        assert_eq!(
+            split_gateway_path("/gw/grok/v1/models/"),
+            Some((ToolId::Grok, "/models".to_string()))
+        );
+        assert_eq!(
+            split_gateway_path("/gw/codex/v1/responses"),
+            Some((ToolId::Codex, "/responses".to_string()))
+        );
+        assert_eq!(split_gateway_path("/gw/other/x"), None);
+        assert_eq!(
+            split_gateway_path("/gw/opencode/v1/chat/completions"),
+            Some((
+                ToolId::Unknown("opencode".to_string()),
+                "/chat/completions".to_string()
+            ))
+        );
+        assert_eq!(
+            split_gateway_path("/gw/opencode/v1beta/models/m:generateContent"),
+            Some((
+                ToolId::Unknown("opencode".to_string()),
+                "/v1beta/models/m:generateContent".to_string()
+            ))
+        );
+        assert_eq!(split_gateway_path("/v1/messages"), None);
+    }
+
+    #[test]
+    fn unauthenticated_health_probe_matches_liveness_paths_only() {
+        assert!(is_unauthenticated_health_probe("HEAD", "/api/hello"));
+        assert!(is_unauthenticated_health_probe("GET", "/api/hello"));
+        // 真实推理端点必须继续走认证，不能被探针放行误伤。
+        assert!(!is_unauthenticated_health_probe("POST", "/api/hello"));
+        assert!(!is_unauthenticated_health_probe("HEAD", "/messages"));
+        assert!(!is_unauthenticated_health_probe("HEAD", "/v1/messages"));
+        assert!(!is_unauthenticated_health_probe("GET", "/api/hello/x"));
+    }
+
+    #[test]
+    fn client_token_reads_api_key_or_bearer() {
+        let headers = "POST /gw/claude/v1/messages HTTP/1.1\r\nx-api-key: cpx-gw-claude-1\r\n";
+        assert_eq!(client_token(headers).as_deref(), Some("cpx-gw-claude-1"));
+        let headers = "POST / HTTP/1.1\r\nAuthorization: Bearer cpx-gw-grok-2\r\n";
+        assert_eq!(client_token(headers).as_deref(), Some("cpx-gw-grok-2"));
+        assert_eq!(client_token("POST / HTTP/1.1\r\n"), None);
+    }
+
+    #[test]
+    fn native_observer_collects_usage_and_stop() {
+        let mut observer = AnthropicSseObserver::default();
+        observer.push(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90,\"output_tokens\":1}}}\n\n");
+        observer.push(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        let usage = observer.usage().unwrap();
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cached_tokens, 90);
+        assert!(usage.cached_tokens_known);
+        assert_eq!(usage.output_tokens, 7);
+        assert!(observer.stopped);
+    }
+
+    #[test]
+    fn anthropic_request_usage_preserves_cache_presence() {
+        for (cached, known) in [
+            (None, false),
+            (Some(0), true),
+        ] {
+            let mut usage = json!({"input_tokens": 10, "output_tokens": 2});
+            if let Some(cached) = cached {
+                usage["cache_read_input_tokens"] = json!(cached);
+            }
+            let body = serde_json::to_vec(&json!({"usage":usage})).unwrap();
+            assert_eq!(anthropic_usage(&body).unwrap().cached_tokens_known, known);
+            let mut observer = AnthropicSseObserver::default();
+            let event = json!({"type":"message_start","message":{"usage":usage}});
+            observer.push(format!("data: {event}\n\n").as_bytes());
+            assert_eq!(observer.usage().unwrap().cached_tokens_known, known);
+        }
+    }
+}

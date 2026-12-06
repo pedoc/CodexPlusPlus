@@ -12,11 +12,72 @@ const MARKET_HOST: &str = "raw.githubusercontent.com";
 const MARKET_PATH_PREFIX: &str = "/BigPizzaV3/CodexPlusPlusScriptMarket/main/";
 const MAX_MARKET_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// 官方拓展的仓库所有者。精选清单里标了 `official` 的条目，仓库也必须属于这里列出的账号或组织，
+/// 才显示「官方」：清单写错或被误改时，别人的仓库也拿不到官方徽章。
+pub const OFFICIAL_OWNERS: &[&str] = &["BigPizzaV3"];
+
+const MARKET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MARKET_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScriptMarketManifest {
     pub version: u64,
     pub updated_at: Option<String>,
     pub scripts: Vec<MarketScript>,
+    /// 精选拓展包（清单里 `kind: "package"` 的条目），锁定到审核过的提交。
+    pub packages: Vec<MarketPackage>,
+    /// 下架名单：`owner/repo`。社区栏不显示，已装的提示停用。
+    pub blocked: Vec<String>,
+}
+
+/// 精选清单里的一个拓展包。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarketPackage {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub author: String,
+    pub tags: Vec<String>,
+    pub homepage: String,
+    pub icon: String,
+    pub updated_at: String,
+    /// `owner/repo`。
+    pub repo: String,
+    /// 审核过的版本 tag（展示用），安装以 `sha` 为准。
+    pub tag: Option<String>,
+    /// 审核过的提交，安装只认它。
+    pub sha: String,
+    /// 清单声明为官方；还要仓库属于 [`OFFICIAL_OWNERS`] 才算官方。
+    pub official_claimed: bool,
+}
+
+impl MarketPackage {
+    pub fn owner(&self) -> &str {
+        self.repo.split('/').next().unwrap_or("")
+    }
+
+    pub fn is_official(&self) -> bool {
+        self.official_claimed && OFFICIAL_OWNERS.iter().any(|owner| owner.eq_ignore_ascii_case(self.owner()))
+    }
+
+    pub fn channel(&self) -> &'static str {
+        if self.is_official() {
+            crate::extension_discovery::CHANNEL_OFFICIAL
+        } else {
+            crate::extension_discovery::CHANNEL_CURATED
+        }
+    }
+
+    pub fn pinned(&self) -> crate::extension_discovery::PinnedPackage {
+        crate::extension_discovery::PinnedPackage {
+            repo: self.repo.clone(),
+            id: self.id.clone(),
+            tag: self.tag.clone(),
+            sha: self.sha.clone(),
+            channel: self.channel().to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +94,21 @@ pub struct MarketScript {
     #[serde(default)]
     pub homepage: String,
     pub script_url: String,
+    /// 清单里的脚本内容 SHA-256；安装后用于核对本地文件未被改过。
     #[serde(default)]
     pub sha256: String,
+    /// 清单里的可选字段，详情页展示用；老条目没有则为空。
+    #[serde(default)]
+    pub requirements: Vec<String>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    /// 可选图标 URL。清单目前还没提供，留好通路：有就用，没有回退默认字形。
+    #[serde(default)]
+    pub icon: String,
+    /// 该脚本最近一次更新的时间（ISO 8601，可只写日期），由市场清单逐条提供（#2781）。
+    /// 老清单没有则为空，前端不显示、按更新时间排序时排到末尾。
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 pub fn parse_market_manifest(raw: Value) -> anyhow::Result<ScriptMarketManifest> {
@@ -45,25 +119,57 @@ pub fn parse_market_manifest(raw: Value) -> anyhow::Result<ScriptMarketManifest>
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
-    let scripts = raw
-        .get("scripts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    let entries = raw.get("scripts").and_then(Value::as_array).cloned().unwrap_or_default();
+    let is_package = |entry: &Value| entry.get("kind").and_then(Value::as_str) == Some("package");
+    let scripts = entries.iter().filter(|entry| !is_package(entry)).cloned().filter_map(parse_market_script).collect();
+    // 拓展包既可以混在 scripts 里（kind: "package"），也可以单独放在 packages 里。
+    let packages = entries
+        .iter()
+        .filter(|entry| is_package(entry))
+        .chain(raw.get("packages").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(parse_market_package)
+        .collect();
+    let blocked = string_list(&raw, "blocked")
         .into_iter()
-        .filter_map(parse_market_script)
+        .filter(|repo| repo.split('/').count() == 2)
         .collect();
 
     Ok(ScriptMarketManifest {
         version,
         updated_at,
         scripts,
+        packages,
+        blocked,
     })
+}
+
+/// 脚本市场固定访问 GitHub raw，必须走系统代理 / 环境变量代理，
+/// 否则需要代理的网络里会一直连不上（#1329 / #1339）。
+/// 重定向只允许跳到受信任的市场地址，避免清单里的链接把请求带到任意主机。
+fn market_http_client(url: &str) -> anyhow::Result<reqwest::Client> {
+    crate::http_client::proxied_client_for_url_with_redirect(
+        "CodexPlusPlus/script-market",
+        url,
+        MARKET_CONNECT_TIMEOUT,
+        MARKET_TOTAL_TIMEOUT,
+        reqwest::redirect::Policy::custom(|attempt| {
+            if validate_market_url(attempt.url().as_str()).is_ok() {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }),
+    )
+    .context("无法建立脚本市场连接")
 }
 
 pub async fn fetch_market_manifest(url: &str) -> anyhow::Result<ScriptMarketManifest> {
     let url = validate_market_url(url)?;
-    let response = market_http_client()?
+    fetch_market_manifest_from(url).await
+}
+
+async fn fetch_market_manifest_from(url: reqwest::Url) -> anyhow::Result<ScriptMarketManifest> {
+    let response = market_http_client(url.as_str())?
         .get(url.clone())
         .send()
         .await
@@ -76,9 +182,17 @@ pub async fn fetch_market_manifest(url: &str) -> anyhow::Result<ScriptMarketMani
     parse_market_manifest(raw)
 }
 
+/// 单文件脚本的大小上限。脚本整份拼进注入包交给页面执行，正常的脚本远小于这个数；
+/// 不设上限的话，清单里一个指错的地址就能让管理器把任意大的东西读进内存、写进拓展目录。
+pub const MARKET_SCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 pub async fn download_script(url: &str) -> anyhow::Result<Vec<u8>> {
     let url = validate_market_url(url)?;
-    let response = market_http_client()?
+    download_script_from(url).await
+}
+
+async fn download_script_from(url: reqwest::Url) -> anyhow::Result<Vec<u8>> {
+    let response = market_http_client(url.as_str())?
         .get(url.clone())
         .send()
         .await
@@ -86,18 +200,6 @@ pub async fn download_script(url: &str) -> anyhow::Result<Vec<u8>> {
         .error_for_status()
         .with_context(|| format!("script download returned an error status {url}"))?;
     read_limited_response(response).await
-}
-
-fn market_http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if validate_market_url(attempt.url().as_str()).is_ok() {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()?)
 }
 
 fn validate_market_url(url: &str) -> anyhow::Result<reqwest::Url> {
@@ -173,6 +275,204 @@ pub async fn install_market_script(
     install_market_script_content(manager, script, &content)
 }
 
+/// 拉清单并合并本地状态。两个 `BridgeRuntimeService` 实现共用，避免各写一遍。
+pub async fn list_market_scripts(manager: &UserScriptManager) -> anyhow::Result<Value> {
+    let manifest = cached_market_manifest(true).await?;
+    Ok(market_scripts_payload(
+        manager,
+        &manifest,
+        "ok",
+        "脚本市场已刷新。",
+    ))
+}
+
+/// 按 id 安装，返回合并后的市场清单 + 本地脚本清单。
+///
+/// 带上本地清单是为了让前端装完即可刷新「已安装」分组，省一次往返。
+pub async fn install_market_script_by_id(
+    manager: &UserScriptManager,
+    id: &str,
+) -> anyhow::Result<Value> {
+    let manifest = fetch_market_manifest(DEFAULT_MARKET_INDEX_URL).await?;
+    let Some(script) = manifest.scripts.iter().find(|script| script.id == id) else {
+        anyhow::bail!("市场清单中未找到该脚本");
+    };
+    install_market_script(manager, script).await?;
+    let mut result = market_scripts_payload(manager, &manifest, "ok", "脚本已安装。");
+    result["user_scripts"] = manager.inventory()?;
+    Ok(result)
+}
+
+/// 精选 / 官方拓展包的安装记录与暂存目录：和 `market_packages_payload` 判断「已安装」用的是同一处。
+fn package_store(manager: &UserScriptManager) -> crate::extension_discovery::CommunityStore {
+    let config_dir = manager.user_dir().parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    crate::extension_discovery::CommunityStore::new(config_dir)
+}
+
+/// Codex 页内安装精选拓展包的第一步：按清单锁定的提交下载、校验并暂存，返回确认框要显示的权限。
+///
+/// 只收 id，仓库与提交从清单里查，不信任页面传来的 sha（与管理器的 `preparePackage` 一致）。
+pub async fn prepare_market_package(manager: &UserScriptManager, id: &str) -> anyhow::Result<Value> {
+    let manifest = cached_market_manifest(false).await?;
+    let package = manifest
+        .packages
+        .iter()
+        .find(|package| package.id == id)
+        .with_context(|| format!("精选清单里没有拓展包 {id}"))?;
+    let endpoints = crate::extension_discovery::Endpoints::github();
+    package_store(manager).prepare_pinned(&endpoints, manager, &package.pinned()).await
+}
+
+/// 用户在确认框里点了安装：把暂存的包换进拓展目录，同步钩子，带回合并后的市场清单与本地脚本清单。
+pub async fn install_market_package(
+    manager: &UserScriptManager,
+    token: &str,
+    enable: bool,
+    replace: bool,
+) -> anyhow::Result<Value> {
+    let mut installed = package_store(manager).install(manager, token, enable, replace)?;
+    if installed["hooks"] == true {
+        let hooks = crate::extension_hooks::sync_default(manager);
+        installed["hooksError"] = hooks.get("error").cloned().unwrap_or(Value::Null);
+        installed["hooksAdded"] = Value::Bool(hooks["added"].as_array().is_some_and(|added| !added.is_empty()));
+    }
+    let manifest = cached_market_manifest(false).await?;
+    let mut result = market_scripts_payload(manager, &manifest, "ok", "拓展已安装。");
+    result["installed"] = installed;
+    result["user_scripts"] = manager.inventory()?;
+    Ok(result)
+}
+
+/// 用户取消安装：清掉暂存。
+pub fn discard_market_package(manager: &UserScriptManager, token: &str) -> Value {
+    package_store(manager).discard(token);
+    serde_json::json!({ "status": "ok" })
+}
+
+/// 桥接路由 `/script-market/package/*` 的分发，两个 `BridgeRuntimeService` 实现共用。
+pub async fn market_package_request(manager: &UserScriptManager, action: &str, payload: &Value) -> anyhow::Result<Value> {
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .with_context(|| format!("缺少参数 {key}"))
+    };
+    let flag = |key: &str| payload.get(key).and_then(Value::as_bool).unwrap_or(false);
+    match action {
+        "prepare" => prepare_market_package(manager, text("id")?).await,
+        "install" => install_market_package(manager, text("token")?, flag("enable"), flag("replace")).await,
+        "discard" => Ok(discard_market_package(manager, text("token")?)),
+        other => anyhow::bail!("未知操作 {other}"),
+    }
+}
+
+/// 把市场清单与本地已安装状态合成给前端的 payload。
+///
+/// 已安装状态来自 `UserScriptManager` 的清单（`installed` / `version` 字段），
+/// 这样前端不必自己比对，也能顺带算出「有更新」。
+pub fn market_scripts_payload(
+    manager: &UserScriptManager,
+    manifest: &ScriptMarketManifest,
+    status: &str,
+    message: &str,
+) -> Value {
+    let installed = manager
+        .inventory()
+        .ok()
+        .map(|inventory| installed_market_versions(&inventory))
+        .unwrap_or_default();
+    let scripts = manifest
+        .scripts
+        .iter()
+        .map(|script| {
+            let local_version = installed.get(script.id.as_str());
+            serde_json::json!({
+                "id": script.id,
+                "name": script.name,
+                "description": script.description,
+                "version": script.version,
+                "author": script.author,
+                "tags": script.tags,
+                "homepage": script.homepage,
+                "requirements": script.requirements,
+                "limitations": script.limitations,
+                "icon": script.icon,
+                "updatedAt": script.updated_at,
+                "installed": local_version.is_some(),
+                "installedVersion": local_version.cloned().unwrap_or_default(),
+                "updateAvailable": local_version
+                    .map(|version| version.as_str() != script.version)
+                    .unwrap_or(false),
+            })
+        })
+        .collect::<Vec<_>>();
+    let (packages, blocked_installed) = market_packages_payload(manager, manifest);
+    serde_json::json!({
+        "status": status,
+        "message": message,
+        "indexUrl": DEFAULT_MARKET_INDEX_URL,
+        "updatedAt": manifest.updated_at.clone().unwrap_or_default(),
+        "scripts": scripts,
+        "packages": packages,
+        "blocked": manifest.blocked,
+        "blockedInstalled": blocked_installed,
+    })
+}
+
+/// 从用户脚本地盘清单里取出 `market_id -> version`，用于判断已安装与有更新。
+fn installed_market_versions(
+    inventory: &Value,
+) -> std::collections::BTreeMap<String, String> {
+    inventory
+        .get("scripts")
+        .and_then(Value::as_array)
+        .map(|scripts| {
+            scripts
+                .iter()
+                .filter_map(|script| {
+                    let id = script.get("market_id").and_then(Value::as_str)?.trim();
+                    if id.is_empty() || script.get("installed") != Some(&Value::Bool(true)) {
+                        return None;
+                    }
+                    let version = script
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    Some((id.to_string(), version.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_market_package(raw: &Value) -> Option<MarketPackage> {
+    let id = required_string(raw, "id")?;
+    let repo = required_string(raw, "repo")?;
+    let sha = required_string(raw, "sha")?;
+    let valid_repo = repo.split('/').count() == 2 && repo.split('/').all(|part| !part.is_empty());
+    let valid_sha = sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit());
+    if !valid_repo || !valid_sha {
+        return None;
+    }
+    Some(MarketPackage {
+        name: required_string(raw, "name").unwrap_or_else(|| id.clone()),
+        id,
+        description: optional_string(raw, "description"),
+        version: optional_string(raw, "version"),
+        author: optional_string(raw, "author"),
+        tags: string_list(raw, "tags"),
+        homepage: optional_string(raw, "homepage"),
+        icon: optional_string(raw, "icon"),
+        updated_at: market_script_updated_at(raw),
+        repo,
+        tag: Some(optional_string(raw, "tag")).filter(|tag| !tag.is_empty()),
+        sha: sha.to_lowercase(),
+        official_claimed: raw.get("official").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
 pub(crate) fn verify_script_sha256(expected: &str, content: &[u8]) -> anyhow::Result<()> {
     let expected = expected.trim();
     if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -183,6 +483,107 @@ pub(crate) fn verify_script_sha256(expected: &str, content: &[u8]) -> anyhow::Re
         bail!("market script checksum verification failed");
     }
     Ok(())
+}
+
+/// 最近一次成功拉到的清单。精选栏、社区栏的下架过滤都用它；10 分钟内不重复拉，拉失败时退回它。
+static MANIFEST_CACHE: std::sync::Mutex<Option<(std::time::Instant, ScriptMarketManifest)>> = std::sync::Mutex::new(None);
+const MANIFEST_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 维护者刚写进市场仓库的清单。raw.githubusercontent 有几分钟 CDN 缓存，这段时间内以它为准，
+/// 免得刚收录的拓展在刷新后又消失。
+static PUBLISHED_MANIFEST: std::sync::Mutex<Option<(std::time::Instant, ScriptMarketManifest)>> = std::sync::Mutex::new(None);
+const PUBLISHED_MANIFEST_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 记下刚写进市场仓库的清单（精选收录 / 更新后调用）。
+pub fn remember_published_manifest(manifest: ScriptMarketManifest) {
+    *MANIFEST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((std::time::Instant::now(), manifest.clone()));
+    *PUBLISHED_MANIFEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((std::time::Instant::now(), manifest));
+}
+
+/// 带缓存地取清单。`force` 时跳过缓存；拉取失败且有旧清单时返回旧清单。
+pub async fn cached_market_manifest(force: bool) -> anyhow::Result<ScriptMarketManifest> {
+    if let Some((at, manifest)) = PUBLISHED_MANIFEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+        if at.elapsed() < PUBLISHED_MANIFEST_TTL {
+            return Ok(manifest.clone());
+        }
+    }
+    if !force {
+        if let Some((at, manifest)) = MANIFEST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            if at.elapsed() < MANIFEST_CACHE_TTL {
+                return Ok(manifest.clone());
+            }
+        }
+    }
+    match fetch_market_manifest(DEFAULT_MARKET_INDEX_URL).await {
+        Ok(manifest) => {
+            *MANIFEST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((std::time::Instant::now(), manifest.clone()));
+            Ok(manifest)
+        }
+        Err(error) => match MANIFEST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            Some((_, manifest)) => Ok(manifest.clone()),
+            None => Err(error),
+        },
+    }
+}
+
+/// 精选清单给社区栏的约束。
+pub fn curated_filter(manifest: &ScriptMarketManifest) -> crate::extension_discovery::CuratedFilter {
+    crate::extension_discovery::CuratedFilter {
+        blocked: manifest.blocked.clone(),
+        curated_repos: manifest.packages.iter().map(|package| package.repo.clone()).collect(),
+        curated_ids: manifest
+            .packages
+            .iter()
+            .map(|package| (package.id.clone(), (package.repo.clone(), package.is_official())))
+            .collect(),
+        official_owners: OFFICIAL_OWNERS.iter().map(|owner| owner.to_string()).collect(),
+    }
+}
+
+/// 精选拓展包与下架提示给前端的部分。已安装状态来自社区安装记录（同仓库才算）。
+pub fn market_packages_payload(manager: &UserScriptManager, manifest: &ScriptMarketManifest) -> (Vec<Value>, Vec<Value>) {
+    let config_dir = manager.user_dir().parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let store = crate::extension_discovery::CommunityStore::new(config_dir);
+    let installed = crate::extension_discovery::installed_records(&store, manager);
+    let mut packages = manifest
+        .packages
+        .iter()
+        .map(|package| {
+            let record = installed.get(&package.id).filter(|record| record.repo.eq_ignore_ascii_case(&package.repo));
+            // 没有安装记录时，本机可能就是它的源码（自己发布的）。
+            let local_source = record.is_none().then(|| crate::extension_discovery::local_source_version(manager, &package.id, &package.repo)).flatten();
+            serde_json::json!({
+                "kind": "package",
+                "id": package.id,
+                "name": package.name,
+                "description": package.description,
+                "version": package.version,
+                "author": package.author,
+                "tags": package.tags,
+                "homepage": package.homepage,
+                "icon": package.icon,
+                "updatedAt": package.updated_at,
+                "repo": package.repo,
+                "tag": package.tag,
+                "sha": package.sha,
+                "official": package.is_official(),
+                "channel": package.channel(),
+                "installed": record.is_some() || local_source.is_some(),
+                "localSource": local_source.is_some(),
+                "installedVersion": record.map(|record| record.version.clone()).or(local_source).unwrap_or_default(),
+                "installedSha": record.map(|record| record.sha.clone()).unwrap_or_default(),
+                "updateAvailable": record.is_some_and(|record| !record.sha.eq_ignore_ascii_case(&package.sha)),
+            })
+        })
+        .collect::<Vec<_>>();
+    // 官方排在精选前面。
+    packages.sort_by_key(|package| package["official"] != true);
+    let blocked_installed = installed
+        .iter()
+        .filter(|(_, record)| manifest.blocked.iter().any(|repo| repo.eq_ignore_ascii_case(&record.repo)))
+        .map(|(id, record)| serde_json::json!({ "id": id, "repo": record.repo }))
+        .collect();
+    (packages, blocked_installed)
 }
 
 fn parse_market_script(raw: Value) -> Option<MarketScript> {
@@ -213,13 +614,43 @@ fn parse_market_script(raw: Value) -> Option<MarketScript> {
         homepage: optional_string(&raw, "homepage"),
         script_url,
         sha256,
+        requirements: string_list(&raw, "requirements"),
+        limitations: string_list(&raw, "limitations"),
+        icon: optional_string(&raw, "icon"),
+        updated_at: market_script_updated_at(&raw),
     })
+}
+
+/// 逐条脚本的更新时间。清单手工维护，兼容 `updated_at` / `updatedAt` 两种写法；
+/// 不在这里校验格式，前端解析失败时按「未标注」处理。
+fn market_script_updated_at(raw: &Value) -> String {
+    ["updated_at", "updatedAt"]
+        .iter()
+        .map(|key| optional_string(raw, key))
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
 }
 
 fn required_sha256(raw: &Value) -> Option<String> {
     let value = required_string(raw, "sha256")?;
     (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| value.to_ascii_lowercase())
+}
+
+/// 取字符串数组字段，去掉空项。清单里 requirements/limitations 都是可选的。
+fn string_list(raw: &Value, key: &str) -> Vec<String> {
+    raw.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn required_string(raw: &Value, key: &str) -> Option<String> {
@@ -259,5 +690,100 @@ mod tests {
         assert!(verify_script_sha256(&checksum, content).is_ok());
         assert!(verify_script_sha256("", content).is_err());
         assert!(verify_script_sha256(&"0".repeat(64), content).is_err());
+    }
+
+    // 市场请求必须走统一代理客户端，但回环地址不能被代理吞掉。URL 白名单只拦公网地址，
+    // 这里直接测内部取数函数，覆盖上游对本地 wiremock 的同类用例。
+    fn loopback_url(server: &wiremock::MockServer, path: &str) -> reqwest::Url {
+        reqwest::Url::parse(&format!("{}{path}", server.uri())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn market_manifest_fetch_reads_index_through_the_shared_client() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/index.json"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "version": 2,
+                "scripts": [{
+                    "id": "demo",
+                    "name": "Demo",
+                    "version": "1.0.0",
+                    "script_url": "https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlusScriptMarket/main/demo.js",
+                    "sha256": "a".repeat(64),
+                }],
+            })))
+            .mount(&server)
+            .await;
+
+        let manifest = fetch_market_manifest_from(loopback_url(&server, "/index.json"))
+            .await
+            .unwrap();
+        assert_eq!(manifest.version, 2);
+        assert_eq!(manifest.scripts.len(), 1);
+        assert_eq!(manifest.scripts[0].id, "demo");
+    }
+
+    #[tokio::test]
+    async fn market_manifest_fetch_error_keeps_status_context() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/index.json"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let error = fetch_market_manifest_from(loopback_url(&server, "/index.json"))
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("script market index returned an error status"));
+        assert!(message.contains("404"));
+    }
+
+    #[tokio::test]
+    async fn market_script_download_returns_body_and_rejects_oversized_bodies() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/demo.js"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_string("console.log('ok');"),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/huge.js"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![
+                b'a';
+                MARKET_SCRIPT_MAX_BYTES + 1
+            ]))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/edge.js"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![
+                b'a';
+                MARKET_SCRIPT_MAX_BYTES
+            ]))
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            download_script_from(loopback_url(&server, "/demo.js"))
+                .await
+                .unwrap(),
+            b"console.log('ok');"
+        );
+        let error = download_script_from(loopback_url(&server, "/huge.js"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error:#}");
+        assert_eq!(
+            download_script_from(loopback_url(&server, "/edge.js"))
+                .await
+                .unwrap()
+                .len(),
+            MARKET_SCRIPT_MAX_BYTES
+        );
     }
 }

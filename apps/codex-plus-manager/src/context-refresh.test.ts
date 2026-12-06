@@ -1,0 +1,515 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import vm from "node:vm";
+
+const catalog = readFileSync(new URL("../../../assets/inject/renderer-inject/70-model-catalog.js", import.meta.url), "utf8");
+const helpers = catalog.slice(catalog.indexOf("  function codexPerModelContextEnabled("),
+  catalog.indexOf("  function patchAppServerModelRequestClient("));
+const service = readFileSync(new URL("../../../assets/inject/renderer-inject/30-service-tier.js", import.meta.url), "utf8");
+const reload = service.slice(service.indexOf("  function codexThreadReloadParams("),
+  service.indexOf("  async function reloadCodexManagedSessionConnection("));
+
+function runtime() {
+  const calls: { method: string; params: any; options: any }[] = [];
+  const state = {
+    relayMode: "aggregate", profileEnabled: true, hostId: "local", status: "idle", turns: 1, fail: "", unloaded: false, ephemeral: false,
+    unloadPolls: 0, unsubscribed: false, nativeWindow: 131072, sentWindows: [] as number[],
+    nativeCatalog: ["selected", "other"],
+    runtime: { status: "ok", models: {
+      selected: { model_context_window: 131072, model_auto_compact_token_limit: 117964 },
+      other: { model_context_window: 65536, model_auto_compact_token_limit: 50000 },
+    } } as any,
+  };
+  const snapshot = {
+    thread: { id: "thread", status: { type: "idle" } }, model: "selected", modelProvider: "fixture",
+    cwd: "C:/project", approvalPolicy: "never", approvalsReviewer: "user", reasoningEffort: "high",
+    runtimeWorkspaceRoots: ["C:/project", "C:/data"], serviceTier: "default",
+    sandbox: { type: "workspaceWrite", writableRoots: ["C:/data"], networkAccess: true,
+      excludeTmpdirEnvVar: true, excludeSlashTmp: false },
+  };
+  const storage = new Map<string, string>();
+  const storageApi = {
+    get length() { return storage.size; },
+    key: (index: number) => [...storage.keys()][index],
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  };
+  const view = {
+    id: "thread", label: "Selected", host: "local", placement: "thread",
+    // currentSessionRef 的返回值；null 时按 id / host 组一份侧栏里解析出的引用。
+    ref: null as null | { session_id: string; title: string; host_id?: string | null },
+  };
+  const trigger = { getBoundingClientRect: () => ({ width: 80 }), querySelector: () => ({ textContent: view.label }) };
+  const composer = { getBoundingClientRect: () => ({ width: 300 }), querySelectorAll: () => [trigger],
+    getAttribute: () => view.placement };
+  const events: string[] = [];
+  let now = Date.now();
+  const send = async (method: string, params: any, options: any) => {
+    calls.push({ method, params, options });
+    if (state.fail === method && (method !== "thread/resume" || params.config)) throw new Error("fixture failure");
+    if (method === "thread/read") return { thread: { ephemeral: state.ephemeral, status: { type: state.unloaded ? "notLoaded" : state.status } } };
+    if (method === "model/list") return { data: state.nativeCatalog.map((model) => ({ model })), nextCursor: null };
+    if (method === "thread/turns/list") return { data: state.turns ? [{}] : [] };
+    if (method === "thread/unsubscribe") {
+      state.unsubscribed = true;
+      state.unloaded = state.unloadPolls === 0;
+      return { status: "unsubscribed" };
+    }
+    if (method === "thread/loaded/list") {
+      if (state.unsubscribed && state.unloadPolls > 0 && --state.unloadPolls === 0) state.unloaded = true;
+      return { data: state.unloaded ? [] : ["thread"] };
+    }
+    if (method === "thread/resume") {
+      if (state.unloaded && params.config) state.nativeWindow = params.config.model_context_window;
+      state.unsubscribed = state.unloaded = false;
+      return snapshot;
+    }
+    if (method === "turn/start") state.sentWindows.push(state.nativeWindow);
+    return {};
+  };
+  const context = vm.createContext({
+    window: { __codexSessionDeleteBridge: {}, localStorage: storageApi }, Map, Set,
+    Date: { now: () => now },
+    setTimeout: (callback: () => void, delay: number) => { now += delay; callback(); },
+    document: {
+      querySelectorAll: () => [composer],
+      // 侧栏选中项始终标着本机：归属不能再从它推断。
+      querySelector: () => ({ getAttribute: () => "local" }),
+    },
+    codexPlusCurrentSessionId: () => view.id,
+    currentSessionRef: () => view.ref ?? { session_id: view.id, title: "", host_id: view.host },
+    normalizedCodexThreadUuid: (value: unknown) => {
+      const id = String(value || "").trim().replace(/^local:/i, "");
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : "";
+    },
+    codexPlusModelMetadata: () => null,
+    codexPlusModelPickerNativeLabelKey: (label: string) => label.toLowerCase(),
+    codexPlusEmitExtensionEvent: (event: string) => events.push(event),
+    codexPlusRpcSerializeTurn: (_thread: string, run: () => any) => run(),
+    codexPlusAppServerClient: () => ({ hostId: "local" }),
+    codexPlusRpcContextSendRequest: () => send,
+    codexRemoteSessionActiveProfile: () => state.profileEnabled ? { relayMode: state.relayMode } : null,
+    codexModelCatalog: { get runtimeContext() { return state.runtime; } },
+    codexPlusModelCollectionSnapshots: new WeakMap(),
+    loadCodexModelCatalog: async () => ({ model: "selected", runtimeContext: state.runtime }),
+    codexBridgePreparationReadTimeoutMs: 8000,
+    codexManagedSessionRecoveryOptions: () => ({ timeoutMs: 5000 }),
+    applyCodexRemoteSessionProviderOverride: (_method: string, params: any) => params,
+    applyCodexManagedSessionConnection: (_method: string, params: any) => params,
+    modelResponseHostId: (params: any, fallback: string) => params?.hostId || fallback,
+    sendCodexPlusDiagnostic() {},
+  });
+  vm.runInContext(reload + helpers
+    + "\nglobalThis.api = { prepare: prepareCodexThreadContextStart, note: noteCodexThreadRuntimeContext, refresh: refreshCodexThreadModelBeforeTurn, session: codexSessionContextService() };", context);
+  const api = context.api;
+  const client = { hostId: "local" };
+  const turn = { threadId: "thread", collaborationMode: { settings: { model: "selected", reasoning_effort: "max" } } };
+  const refresh = () => api.refresh(client, send, "turn/start", turn, { clientUserMessageId: "user-message" });
+  return { api, context, calls, state, snapshot, send, client, turn, refresh, view, events, storage };
+}
+
+describe("runtime context refresh", () => {
+  it("uses the changed window for the first native turn after a deferred edit", async () => {
+    const env = runtime();
+    env.state.status = "active";
+    assert.equal((await env.api.session.set("thread", "selected", 400000)).status, "deferred");
+    env.state.status = "idle";
+    env.state.unloadPolls = 3;
+
+    await env.refresh();
+    await env.send("turn/start", env.turn, {});
+
+    assert.deepEqual(env.state.sentWindows, [400000], "a warm resume ignores config overrides");
+    assert.equal(env.calls.filter((call) => call.method === "thread/loaded/list").length, 3);
+  });
+
+  it("does not send, cache or lose a deferred edit if another subscriber prevents unloading", async () => {
+    const env = runtime();
+    env.state.status = "active";
+    await env.api.session.set("thread", "selected", 400000);
+    env.state.status = "idle";
+    env.state.unloadPolls = Infinity;
+    const submit = async () => {
+      await env.refresh();
+      await env.send("turn/start", env.turn, {});
+    };
+    await assert.rejects(submit(), /尚未卸载/);
+    assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+    assert.deepEqual(env.state.sentWindows, []);
+    assert.equal(env.api.session.read().override, 400000);
+    env.state.unloadPolls = 1;
+    await submit();
+    assert.deepEqual(env.state.sentWindows, [400000]);
+  });
+
+  it("rejects overrides when the native startup catalog is missing a model present on disk", async () => {
+    const env = runtime();
+    env.state.nativeCatalog = ["other"];
+    await assert.rejects(env.api.session.set("thread", "selected", 400000), /尚未加载.*重启/);
+    assert.equal(env.api.session.read().override, null);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
+    env.state.nativeCatalog = ["selected", "other"];
+    assert.equal((await env.api.session.set("thread", "selected", 400000)).status, "applied");
+  });
+
+  it("sets and resets only the selected local thread and model, without inheriting on fork", async () => {
+    const env = runtime();
+    const session = env.api.session;
+    env.state.runtime.effectiveWindowPercents = { selected: 95 };
+    env.state.runtime.effectiveWindows = { selected: 124518 };
+    assert.equal(session.read().defaultWindow, 131072);
+    assert.equal(session.read().effectiveWindow, 124518);
+    assert.equal((await session.set("thread", "selected", 200000)).status, "applied");
+    assert.equal(session.read().effectiveWindow, 190000);
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 200000);
+    assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, 179998);
+    const fork = await env.api.prepare("thread/fork", { threadId: "thread", model: "selected" }, "local");
+    assert.equal(fork.config.model_context_window, 131072);
+    env.view.label = "Other";
+    assert.equal(session.read().config.model_context_window, 65536);
+    await assert.rejects(session.set("thread", "selected", 250000), /已切换/);
+    env.view.label = "Selected";
+    env.view.id = "other-thread";
+    assert.equal(session.read().override, null);
+    env.view.id = "thread";
+    env.view.host = "remote";
+    assert.equal(session.read(), null);
+    env.view.host = "local";
+    env.view.placement = "home";
+    assert.equal(session.read().threadId, "");
+    await assert.rejects(session.set("", "selected", 250000), /已切换/);
+    env.view.placement = "thread";
+    env.state.runtime.models.selected = { model_context_window: 262144, model_auto_compact_token_limit: 235928 };
+    env.state.runtime.effectiveWindows.selected = 249036;
+    env.context.window.__codexPlusObservedContextWindows = new Map([["thread", 190000]]);
+    env.calls.length = 0;
+    assert.equal(session.read().defaultWindow, 262144);
+    assert.equal(session.read().override, 200000);
+    assert.equal(await env.refresh(), null, "a matching native override must not reload on provider changes");
+    assert.equal(env.calls.length, 0);
+    await session.set("thread", "selected", null);
+    assert.equal(env.storage.size, 0);
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 262144);
+    assert.equal(session.read().effectiveWindow, 249036);
+    assert.deepEqual(env.events, ["sessionContext/changed", "sessionContext/changed"]);
+  });
+
+  it("does not treat a session with unresolved host as local when the sidebar row is missing", async () => {
+    const env = runtime();
+    const session = env.api.session;
+    const id = "11111111-1111-4111-8111-111111111111";
+    env.view.id = id;
+    env.view.ref = { session_id: `local:${id}`, title: "", host_id: "local" };
+    assert.equal(session.read().threadId, id, "a resolved local ref still counts as local");
+    // 侧栏收起或会话不在列表：currentSessionRef 只能从地址取 ID，没有 host_id。
+    env.view.ref = { session_id: id, title: "" };
+    assert.equal(session.read(), null);
+    await assert.rejects(session.set(id, "selected", 250000), /已切换/);
+    // 侧栏行解析不出归属（冲突 / 未知）时 host_id 为 null。
+    env.view.ref = { session_id: id, title: "", host_id: null };
+    assert.equal(session.read(), null);
+    // 引用指向别的会话（侧栏选中项滞后），即使那条是本机也不能借用它的归属。
+    env.view.ref = { session_id: "22222222-2222-4222-8222-222222222222", title: "", host_id: "local" };
+    assert.equal(session.read(), null);
+    env.view.ref = { session_id: id, title: "", host_id: "remote-ssh:fixture" };
+    assert.equal(session.read(), null);
+    assert.equal(env.storage.size, 0);
+    assert.equal(env.calls.length, 0);
+    // 首页新对话没有会话 ID，仍只读展示目录默认值。
+    env.view.placement = "home";
+    assert.equal(session.read().threadId, "");
+  });
+
+  it("keeps display fallback separate from native stale-window detection", async () => {
+    const env = runtime();
+    const session = env.api.session;
+    await env.refresh();
+    env.context.window.__codexPlusObservedContextWindows = new Map([["thread", 124518]]);
+    env.calls.length = 0;
+    assert.equal(session.read().effectiveWindow, 131072);
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.calls.length, 0, "an unspecified percentage cannot trigger a mismatch");
+    assert.equal((await session.set("thread", "selected", 200000)).status, "applied");
+    env.context.window.__codexPlusObservedContextWindows.set("thread", 190000);
+    env.calls.length = 0;
+    assert.equal((await session.set("thread", "selected", 200000)).status, "unchanged");
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
+    env.state.ephemeral = true;
+    await assert.rejects(session.set("thread", "selected", 200000), /临时会话/);
+  });
+
+  it("does not interrupt a running turn and rolls back a failed edit", async () => {
+    const env = runtime();
+    const session = env.api.session;
+    env.state.status = "active";
+    assert.equal((await session.set("thread", "selected", 250000)).status, "deferred");
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
+    env.state.status = "idle";
+    assert.equal(await env.refresh(), true);
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 250000);
+    env.state.fail = "thread/read";
+    await assert.rejects(session.set("thread", "selected", null), /fixture failure/);
+    assert.equal(session.read().override, 250000);
+    env.state.fail = "";
+    env.state.runtime = { status: "failed", message: "fixture catalog unavailable" };
+    await assert.rejects(session.refresh(), /fixture catalog unavailable/);
+    assert.equal(session.read(), null);
+  });
+
+  it("validates the editable range and reports unsupported writes instead of success", async () => {
+    const env = runtime();
+    const session = env.api.session;
+    for (const value of [1, 7999, 2000000.1, 2000001, Number.MAX_SAFE_INTEGER]) {
+      await assert.rejects(session.set("thread", "selected", value), /8K 至 2M/);
+    }
+    assert.equal(env.storage.size, 0);
+    assert.equal(env.calls.length, 0);
+    assert.equal((await session.set("thread", "selected", 8000)).status, "applied");
+    assert.equal((await session.set("thread", "selected", 2000000)).status, "applied");
+    env.context.window.__codexSessionDeleteBridge = undefined;
+    await assert.rejects(session.set("thread", "selected", 8000), /未启用/);
+    env.context.window.__codexSessionDeleteBridge = {};
+    env.state.runtime = { status: "unsupported", message: "fixed catalog ceiling" };
+    await assert.rejects(session.set("thread", "selected", 2000000), /已切换/);
+    await assert.rejects(session.refresh(), /fixed catalog ceiling/);
+    assert.equal(env.storage.size, 1);
+  });
+
+  it("does not promise to apply an explicit edit before the first turn is persisted", async () => {
+    const env = runtime();
+    env.state.turns = 0;
+    await assert.rejects(env.api.session.set("thread", "selected", 250000), /尚未保存首轮/);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list", "thread/turns/list"]);
+    assert.equal(env.api.session.read().override, null);
+  });
+
+  it("ignores undated and expired overrides and bounds storage", async () => {
+    const env = runtime();
+    const session = env.api.session;
+    const key = 'codex-plus:thread-context:["thread","selected"]';
+    const now = env.context.Date.now();
+    env.storage.set(key, "400000");
+    assert.equal(session.read().override, null);
+    env.storage.set(key, `400000:${now - 90 * 86400000}`);
+    assert.equal(session.read().override, null);
+    env.storage.set("unrelated", "keep");
+    for (let index = 0; index < 256; index++) {
+      env.storage.set(`codex-plus:thread-context:["other-${index}","selected"]`, `400000:${now - index - 1}`);
+    }
+    env.storage.set('codex-plus:thread-context:["expired","selected"]', `400000:${now - 91 * 86400000}`);
+    env.storage.set('codex-plus:thread-context:["undated","selected"]', "400000");
+    await session.set("thread", "selected", 200000);
+    assert.equal(env.storage.size, 257);
+    assert.equal(env.storage.get("unrelated"), "keep");
+    assert.equal(env.storage.has('codex-plus:thread-context:["expired","selected"]'), false);
+    assert.equal(env.storage.has('codex-plus:thread-context:["undated","selected"]'), false);
+    assert.equal(env.storage.has('codex-plus:thread-context:["other-255","selected"]'), false);
+    assert.equal(session.read().override, 200000);
+  });
+
+  it("configures a fresh thread before its first turn without unloading it", async () => {
+    const env = runtime();
+    const params = await env.api.prepare("thread/start", { model: "selected", config: { unrelated: true } }, "local");
+    assert.equal(params.config.unrelated, true);
+    assert.equal(params.config.model_context_window, 131072);
+    env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
+    env.state.turns = 0;
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.calls.length, 0);
+  });
+
+  it("applies same-model increases, decreases and compact-only changes once", async () => {
+    const env = runtime();
+    for (const [window, compact] of [[131072, 117964], [262144, 200000], [65536, 50000], [65536, 40000]]) {
+      env.state.runtime.models.selected = { model_context_window: window, model_auto_compact_token_limit: compact };
+      env.calls.length = 0;
+      assert.equal(await env.refresh(), true);
+      assert.deepEqual(env.calls.map(call => call.method),
+        ["thread/read", "thread/turns/list", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume"]);
+      assert.equal(env.calls.at(-1)!.params.config.model_context_window, window);
+      assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, compact);
+      env.calls.length = 0;
+      assert.equal(await env.refresh(), null);
+      assert.equal(env.calls.length, 0);
+    }
+  });
+
+  it("keeps equal-context account aliases on the native turn path even after a quota failure", async () => {
+    const env = runtime();
+    const params = await env.api.prepare("thread/start", { model: "selected" }, "local");
+    env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
+    env.state.runtime.models.alias = {
+      model_auto_compact_token_limit: 117964, model_context_window: 131072,
+    };
+    env.state.status = "active";
+    for (const model of ["alias", "selected", "alias"]) {
+      env.turn.collaborationMode.settings.model = model;
+      assert.equal(await env.refresh(), null);
+      assert.equal(env.turn.collaborationMode.settings.model, model);
+    }
+    assert.equal(env.calls.length, 0, "equal limits must not unsubscribe or resume the native thread");
+  });
+
+  it("does not trust a matching signature from a previous injection that accepted warm resumes", async () => {
+    const env = runtime();
+    env.context.window.__codexPlusThreadContexts = new Map([["thread", "[131072,117964]"]]);
+    env.state.nativeWindow = 65536;
+    assert.equal(await env.refresh(), true);
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [131072]);
+  });
+
+  it("repairs a stale native window even when the saved context signature matches", async () => {
+    const env = runtime();
+    env.state.runtime.models.selected = { model_context_window: 500000, model_auto_compact_token_limit: 450000 };
+    env.state.runtime.effectiveWindows = { selected: 475000 };
+    const params = await env.api.prepare("thread/start", { model: "selected" }, "local");
+    env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
+    const observed = env.context.window.__codexPlusObservedContextWindows = new Map([["thread", 258400]]);
+
+    assert.equal(await env.refresh(), true);
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 500000);
+    assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, 450000);
+    assert.equal(observed.has("thread"), false, "do not treat a pre-resume notification as new evidence");
+
+    env.calls.length = 0;
+    observed.set("thread", 258400);
+    assert.equal(await env.refresh(), null, "a persistent native mismatch must not reload on every send");
+    observed.set("thread", 475000);
+    assert.equal(await env.refresh(), null, "compare the effective window, not the configured size");
+    assert.deepEqual(env.calls, []);
+    observed.set("thread", 258400);
+    assert.equal(await env.refresh(), true, "a new mismatch after convergence is eligible for repair");
+  });
+
+  it("retries a native mismatch when the cold resume fails", async () => {
+    const env = runtime();
+    env.state.runtime.effectiveWindows = { selected: 131072 };
+    assert.equal(await env.refresh(), true);
+    env.context.window.__codexPlusObservedContextWindows = new Map([["thread", 65536]]);
+    env.state.fail = "thread/resume";
+    await assert.rejects(env.refresh(), /fixture failure/);
+    env.state.fail = "";
+    assert.equal(await env.refresh(), true);
+  });
+
+  it("still checks thread safety when an account alias changes the actual context limits", async () => {
+    const env = runtime();
+    const params = await env.api.prepare("thread/start", { model: "selected" }, "local");
+    env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
+    env.turn.collaborationMode.settings.model = "other";
+    env.state.status = "active";
+    await assert.rejects(env.refresh(), /当前回复/);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read"]);
+  });
+
+  it("refreshes context after a finished turn leaves a system error status", async () => {
+    const env = runtime();
+    env.state.status = "systemError";
+    env.snapshot.thread.status.type = "systemError";
+    assert.equal(await env.refresh(), true);
+    assert.deepEqual(env.calls.map(call => call.method),
+      ["thread/read", "thread/turns/list", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume"]);
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 131072);
+  });
+
+  it("uses collaboration-mode model selection and preserves permissions and workspace settings", async () => {
+    const env = runtime();
+    env.turn.collaborationMode.settings.model = "other";
+    await env.refresh();
+    const params = env.calls.at(-1)!.params;
+    assert.equal(params.model, "other");
+    assert.equal(params.modelProvider, "fixture");
+    assert.equal(params.config.model_reasoning_effort, "max");
+    assert.equal(params.config.model_context_window, 65536);
+    assert.deepEqual(params.runtimeWorkspaceRoots, env.snapshot.runtimeWorkspaceRoots);
+    assert.equal(params.cwd, env.snapshot.cwd);
+    assert.equal(params.approvalPolicy, "never");
+    assert.equal(params.serviceTier, "default");
+    assert.equal(params.sandbox, "workspace-write");
+    assert.deepEqual(Array.from(params.config.sandbox_workspace_write.writable_roots), ["C:/data"]);
+    assert.equal(params.config.sandbox_workspace_write.network_access, true);
+    assert.equal(env.calls[0].options.clientUserMessageId, undefined);
+  });
+
+  it("never unloads busy or fresh threads and releases its lock after errors", async () => {
+    const env = runtime();
+    env.state.status = "active";
+    await assert.rejects(env.refresh(), /当前回复/);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read"]);
+    env.state.status = "idle";
+    env.state.turns = 0;
+    env.calls.length = 0;
+    // #3062：没有历史的新线程（26.1106 的 attachToSource 侧聊）放行原生首轮，不卸载、不记签名。
+    assert.equal(await env.refresh(), null);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read", "thread/turns/list"]);
+    assert.equal(env.context.window.__codexPlusThreadContexts?.size ?? 0, 0);
+    env.state.turns = 1;
+    env.calls.length = 0;
+    assert.equal(await env.refresh(), true, "the next submission applies the context once history exists");
+    assert.equal(env.calls.some(call => call.method === "thread/unsubscribe"), true);
+  });
+
+  // #3041：侧边聊天是 ephemeral 分叉，没有历史也不能卸载恢复；不报「尚无历史」，也不重建。
+  it("skips ephemeral side-chat forks instead of rejecting them", async () => {
+    const env = runtime();
+    env.state.ephemeral = true;
+    env.state.turns = 0;
+    assert.equal(await env.refresh(), null);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read"]);
+    env.calls.length = 0;
+    assert.equal(await env.refresh(), null);
+    assert.deepEqual(env.calls.map(call => call.method), [], "the fork's signature is remembered");
+  });
+
+  it("does not remember failed restores and retries on the next submission", async () => {
+    const env = runtime();
+    env.state.fail = "thread/resume";
+    await assert.rejects(env.refresh(), /fixture failure/);
+    assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+    env.state.fail = "";
+    assert.equal(await env.refresh(), true);
+  });
+
+  it("propagates native unsubscribe errors before restoring or sending a turn", async () => {
+    const env = runtime();
+    env.state.fail = "thread/unsubscribe";
+    await assert.rejects(env.refresh(), /fixture failure/);
+    assert.equal(env.calls.some(call => call.method === "thread/resume" && call.params.config), false);
+    assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+  });
+
+  it("refreshes a worker's managed catalog when its provider write switch is disabled", async () => {
+    const env = runtime();
+    env.state.profileEnabled = false;
+    const params = await env.api.prepare("thread/start", { model: "selected" }, "local");
+    assert.equal(params.config.model_context_window, 131072);
+    assert.equal(await env.refresh(), true);
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 131072);
+  });
+
+  it("leaves remote, official and external catalogs alone", async () => {
+    const env = runtime();
+    env.client.hostId = "remote";
+    assert.equal(await env.refresh(), null);
+    env.client.hostId = "local";
+    env.state.relayMode = "official";
+    env.state.runtime = null;
+    assert.equal(await env.refresh(), null);
+    env.state.relayMode = "aggregate";
+    env.state.runtime = null;
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.calls.length, 0);
+  });
+
+  it("surfaces catalog failures and old fixed ceilings before sending anything", async () => {
+    const env = runtime();
+    for (const status of ["failed", "unsupported"]) {
+      env.state.runtime = { status, message: "fixture catalog error" };
+      await assert.rejects(env.refresh(), /fixture catalog error/);
+    }
+    assert.equal(env.calls.length, 0);
+  });
+});
