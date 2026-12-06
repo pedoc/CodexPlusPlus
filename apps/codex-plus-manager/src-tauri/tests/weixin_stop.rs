@@ -26,6 +26,7 @@ fn stops_connection_when_settings_cannot_be_saved() {
         .save(&BackendSettings {
             weixin_connect_base_url: format!("http://{}", listener.local_addr().unwrap()),
             weixin_connect_token: "test-token".into(),
+            weixin_connect_allow_from: "*".into(),
             weixin_connect_account_id: "test-account".into(),
             weixin_connect_work_dir: temp.path().display().to_string(),
             ..BackendSettings::default()
