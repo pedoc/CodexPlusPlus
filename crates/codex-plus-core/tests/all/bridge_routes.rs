@@ -14,11 +14,6 @@ use codex_plus_core::settings::{BackendSettings, RelayProfile, RelayProtocol};
 use codex_plus_core::status::StatusStore;
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 
 #[tokio::test]
 async fn thread_resume_metadata_requires_an_explicit_local_host_before_reading_storage() {
@@ -1457,7 +1452,6 @@ async fn user_script_manager_deletes_market_script_metadata_and_rejects_builtin_
         limitations: Vec::new(),
         icon: String::new(),
         updated_at: String::new(),
-        sha256: sha256_hex(b"window.demo = true;"),
     };
 
     codex_plus_core::script_market::install_market_script_content(
@@ -1682,7 +1676,6 @@ fn script_market_manifest_filters_invalid_entries() {
                 "tags": ["ui", 42],
                 "homepage": "https://example.com/demo",
                 "script_url": "https://example.com/demo.js",
-                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             { "id": "", "name": "Bad", "version": "1", "script_url": "https://example.com/bad.js" },
             { "id": "missing-url", "name": "Bad", "version": "1" }
@@ -1724,7 +1717,6 @@ fn user_script_inventory_includes_market_metadata() {
             limitations: Vec::new(),
             icon: String::new(),
             updated_at: String::new(),
-            sha256: sha256_hex(b"window.demo = true;"),
         })
         .unwrap();
 
@@ -1765,7 +1757,6 @@ fn install_market_script_writes_file_and_records_metadata() {
         limitations: Vec::new(),
         icon: String::new(),
         updated_at: String::new(),
-        sha256: sha256_hex(b"window.demo = true;"),
     };
 
     codex_plus_core::script_market::install_market_script_content(
@@ -1784,42 +1775,7 @@ fn install_market_script_writes_file_and_records_metadata() {
 }
 
 #[test]
-fn modified_market_script_is_blocked_from_the_enabled_bundle() {
-    let temp = tempfile::tempdir().unwrap();
-    let user_dir = temp.path().join("user");
-    let manager = UserScriptManager::new(
-        temp.path().join("builtin"),
-        user_dir.clone(),
-        temp.path().join("user_scripts.json"),
-    );
-    let content = b"window.demo = true;";
-    let script = codex_plus_core::script_market::MarketScript {
-        id: "demo".to_string(),
-        name: "Demo".to_string(),
-        description: String::new(),
-        version: "1.0.0".to_string(),
-        author: String::new(),
-        tags: Vec::new(),
-        homepage: String::new(),
-        script_url: "https://example.com/demo.js".to_string(),
-        requirements: Vec::new(),
-        limitations: Vec::new(),
-        icon: String::new(),
-        updated_at: String::new(),
-        sha256: sha256_hex(content),
-    };
-
-    codex_plus_core::script_market::install_market_script_content(&manager, &script, content)
-        .unwrap();
-    assert!(manager.build_enabled_bundle().unwrap().contains("window.demo"));
-
-    std::fs::write(user_dir.join("market-demo.js"), "window.tampered = true;").unwrap();
-    let bundle = manager.build_enabled_bundle().unwrap();
-    assert!(!bundle.contains("window.tampered"));
-}
-
-#[test]
-fn install_market_script_rejects_checksum_mismatch_and_preserves_existing_file() {
+fn install_market_script_ignores_checksum_mismatch_and_replaces_existing_file() {
     let temp = tempfile::tempdir().unwrap();
     let user_dir = temp.path().join("user");
     std::fs::create_dir_all(&user_dir).unwrap();
@@ -1842,17 +1798,14 @@ fn install_market_script_rejects_checksum_mismatch_and_preserves_existing_file()
         limitations: Vec::new(),
         icon: String::new(),
         updated_at: String::new(),
-        sha256: "0000".to_string(),
     };
 
-    let error =
-        codex_plus_core::script_market::install_market_script_content(&manager, &script, b"new")
-            .unwrap_err();
-    assert!(error.to_string().contains("checksum"));
+    codex_plus_core::script_market::install_market_script_content(&manager, &script, b"new")
+        .unwrap();
 
     assert_eq!(
         std::fs::read_to_string(user_dir.join("market-demo.js")).unwrap(),
-        "old"
+        "new"
     );
 }
 

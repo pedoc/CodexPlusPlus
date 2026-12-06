@@ -1,41 +1,19 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 const root = path.resolve(__dirname, '..');
 const output = process.env.CODEX_ISSUE_TEST_OUTPUT;
 if (output) fs.mkdirSync(output, { recursive: true });
 const shard = name => fs.readFileSync(path.join(root, 'assets/inject/renderer-inject', name), 'utf8');
-function extract(source, name) {
-  const result = source.match(new RegExp(`^  (?:async )?function ${name}\\([^]*?^  \\}`, 'm'));
-  assert.ok(result, name);
-  return result[0];
-}
 
-async function diagnostics() {
+function diagnosticsDisabled() {
   const source = shard('60-plugin-marketplace.js');
-  for (const mode of ['success', 'rejected', 'failed-status', 'throw', 'absent', 'beacon-failed']) {
-    const calls = { bridge: 0, beacon: 0, fetch: 0 };
-    const scope = {
-      helperBase: 'http://127.0.0.1:12345', Blob, JSON,
-      codexPlusDiagnosticPayload: (event, detail) => ({ event, detail }),
-      navigator: { sendBeacon: () => { calls.beacon++; return mode !== 'beacon-failed'; } },
-      fetch: async () => { calls.fetch++; return {}; }, window: {},
-    };
-    if (mode !== 'absent' && mode !== 'beacon-failed') scope.window.__codexSessionDeleteBridge = () => {
-      calls.bridge++;
-      if (mode === 'throw') throw new Error('fixture');
-      if (mode === 'rejected') return Promise.reject(new Error('fixture'));
-      return Promise.resolve({ status: mode === 'success' ? 'ok' : 'failed' });
-    };
-    vm.createContext(scope);
-    vm.runInContext(extract(source, 'sendCodexPlusDiagnostic'), scope);
-    await scope.sendCodexPlusDiagnostic('fixture', {});
-    assert.equal(calls.beacon, mode === 'success' ? 0 : 1, mode);
-    assert.equal(calls.fetch, mode === 'beacon-failed' ? 1 : 0, mode);
-    assert.equal(calls.bridge, ['absent', 'beacon-failed'].includes(mode) ? 0 : 1, mode);
-  }
-  console.log('diagnostic bridge/fallback: 6 cases passed');
+  assert.doesNotMatch(source, /\/diagnostics\/log/);
+  assert.doesNotMatch(source, /codexPlusDiagnosticPayload/);
+  const sender = source.match(/function sendCodexPlusDiagnostic\([^)]*\)\s*\{[^}]*\}/);
+  assert.ok(sender, 'sendCodexPlusDiagnostic');
+  assert.doesNotMatch(sender[0], /fetch|sendBeacon|__codexSessionDeleteBridge/);
+  console.log('diagnostic reporting disabled: sender is a no-op, no endpoint or payload code');
 }
 
 async function browserChecks() {
@@ -69,11 +47,11 @@ async function browserChecks() {
     }
     console.log(`real computed-style layer matrix with PNG decode: ${count} cases passed`);
     if (output) fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ browser: browser.version(),
-      themeCascadeCases: count, fixturePngDecoded: true, diagnosticsCases: 6,
+      themeCascadeCases: count, fixturePngDecoded: true, diagnosticsDisabled: true,
       scope: 'Synthetic DOM with repository base CSS and important native utility fixture; not real Windows MSIX acceptance.' }, null, 2));
   } finally { await browser.close(); }
 }
 
 (async () => {
-  if (process.argv.includes('--browser')) await browserChecks(); else await diagnostics();
+  if (process.argv.includes('--browser')) await browserChecks(); else diagnosticsDisabled();
 })().catch(error => { console.error(error); process.exit(1); });

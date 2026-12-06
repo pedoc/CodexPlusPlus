@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diagnosticFacts, filterLogEntries, formatLogTime, logTone, parseLogLine, parseLogText, summarizeDetail } from "./log-view-model.ts";
+import { filterLogEntries, formatLogTime, logTone, parseLogLine, parseLogText, summarizeDetail } from "./log-view-model.ts";
 
 test("诊断日志一行 JSON 解析成事件名、时间、摘要和格式化的明细", () => {
   const raw = JSON.stringify({ timestamp_ms: 1793689309389, pid: 17040, event: "manager.save_settings", detail: { activeRelayId: "codex-plus-gateway", relayProfiles: [{ id: "a" }, { id: "b" }], ok: true } });
@@ -60,31 +60,4 @@ test("时间：当天只显示时分秒，跨天带月日", () => {
   assert.equal(formatLogTime(new Date(2026, 10, 3, 9, 5, 7).getTime(), now), "09:05:07");
   assert.equal(formatLogTime(new Date(2026, 10, 2, 23, 59, 1).getTime(), now), "11-02 23:59:01");
   assert.equal(formatLogTime(null, now), "");
-});
-
-test("诊断报告挑出版本、Codex 应用、快捷方式和最近启动；不是 JSON 时不挑", () => {
-  const report = JSON.stringify({
-    generatedAtMs: 1,
-    version: "2.2.0",
-    overview: {
-      codex_app: { status: "found", path: "/Applications/ChatGPT.app" },
-      codex_version: "26.1027.61615",
-      silent_shortcut: { status: "missing", path: "/Applications/Codex++.app" },
-      management_shortcut: { status: "missing", path: "/Applications/Codex++.app" },
-      latest_launch: { status: "stopped", phase: "user_stopped" },
-    },
-  });
-  const facts = diagnosticFacts(report);
-  assert.deepEqual(facts.map((fact) => fact.label), ["Codex++ 版本", "Codex 应用", "Codex 版本", "静默启动入口", "管理入口", "最近一次启动"]);
-  // 状态词翻成中文，路径原样。
-  assert.equal(facts[1].status, "已找到");
-  assert.equal(facts[1].value, "/Applications/ChatGPT.app");
-  assert.equal(facts[1].tone, "ok");
-  assert.equal(facts[3].status, "未找到");
-  assert.equal(facts[3].tone, "warn");
-  assert.equal(facts[5].status, "已停止");
-  assert.equal(facts[5].value, "手动停止");
-  assert.equal(facts[0].status, undefined);
-  assert.equal(facts[0].value, "2.2.0");
-  assert.deepEqual(diagnosticFacts("尚未生成诊断报告。"), []);
 });

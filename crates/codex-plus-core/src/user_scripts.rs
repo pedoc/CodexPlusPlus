@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -259,8 +259,6 @@ pub struct MarketScriptInstall {
     pub version: String,
     pub script_url: String,
     pub homepage: String,
-    #[serde(default)]
-    pub sha256: String,
     pub installed_at: String,
 }
 
@@ -650,7 +648,6 @@ impl UserScriptManager {
                 version: script.version.clone(),
                 script_url: script.script_url.clone(),
                 homepage: script.homepage.clone(),
-                sha256: script.sha256.clone(),
                 installed_at: current_unix_timestamp_string(),
             },
         );
@@ -1636,11 +1633,6 @@ impl UserScriptManager {
             .scan_script_files(&config)?
             .into_iter()
             .filter_map(|script| {
-                if let Some(market) = config.market.get(&script.key)
-                    && !market_script_matches_checksum(&script.path, market)
-                {
-                    return None;
-                }
                 let source = enabled_script_source(&script)?;
                 Some((script.key.clone(), wrap_script(&script, &source)))
             })
@@ -1672,11 +1664,6 @@ impl UserScriptManager {
             Value::Array(services)
         ));
         for script in self.scan_script_files(&config)? {
-            if let Some(market) = config.market.get(&script.key)
-                && !market_script_matches_checksum(&script.path, market)
-            {
-                continue;
-            }
             let Some(source) = enabled_script_source(&script) else {
                 continue;
             };
@@ -1759,16 +1746,11 @@ impl UserScriptManager {
             .into_iter()
             .map(|script| {
                 let market = config.market.get(&script.key);
-                let blocked = market.is_some_and(|item| {
-                    !market_script_matches_checksum(&script.path, item)
-                });
                 let package_error = script
                     .package
                     .as_ref()
                     .and_then(|package| package.error.as_deref());
-                let fallback_status = if blocked {
-                    "blocked"
-                } else if !config.enabled || !script.enabled {
+                let fallback_status = if !config.enabled || !script.enabled {
                     "disabled"
                 } else if package_error.is_some() {
                     "failed"
@@ -1776,15 +1758,13 @@ impl UserScriptManager {
                     "not_loaded"
                 };
                 let live = runtime_scripts.and_then(|items| items.get(&script.key));
-                let status = if blocked || fallback_status == "disabled" || package_error.is_some() {
+                let status = if fallback_status == "disabled" || package_error.is_some() {
                     fallback_status
                 } else {
                     live.and_then(|item| item.get("status").and_then(Value::as_str))
                         .unwrap_or(fallback_status)
                 };
-                let error = if blocked {
-                    "market script checksum verification failed"
-                } else if fallback_status == "disabled" {
+                let error = if fallback_status == "disabled" {
                     ""
                 } else if let Some(error) = package_error {
                     error
@@ -1926,13 +1906,6 @@ struct UserScriptFile {
     package: Option<ExtensionPackage>,
     /// 官方拓展包被哪个启用中的拓展包顶替（那个包的 `replaces` 写了它接替的原内置拓展 id）；顶替时 `enabled` 为 false。
     replaced_by: Option<String>,
-}
-
-fn market_script_matches_checksum(path: &Path, market: &MarketScriptInstall) -> bool {
-    let Ok(content) = fs::read(path) else {
-        return false;
-    };
-    crate::script_market::verify_script_sha256(&market.sha256, &content).is_ok()
 }
 
 /// 一个拓展包：目录 + `codexpp.json`。
@@ -3522,7 +3495,6 @@ fn market_install_from_value(value: &Value) -> Option<MarketScriptInstall> {
         version: string_field(raw, "version")?,
         script_url: string_field(raw, "script_url")?,
         homepage: string_field(raw, "homepage").unwrap_or_default(),
-        sha256: string_field(raw, "sha256").unwrap_or_default(),
         installed_at: string_field(raw, "installed_at").unwrap_or_default(),
     })
 }

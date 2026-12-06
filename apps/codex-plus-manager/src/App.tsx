@@ -76,7 +76,6 @@ import type {
   CcsProvidersResult,
   ClaudeLocalStatus,
   CommandResult,
-  DiagnosticsResult,
   EnvConflict,
   EnvConflictsResult,
   ExtractRelayCommonConfigResult,
@@ -493,7 +492,6 @@ export function App() {
   localSessionsRef.current = localSessions;
   const [liveContextEntries, setLiveContextEntries] = useState<CodexContextEntries | null>(null);
   const [logs, setLogs] = useState<LogsResult | null>(null);
-  const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [watcher, setWatcher] = useState<WatcherResult | null>(null);
   // 皮肤界面已移到 Codex 里；管理器只留网页一键换肤确认和「恢复默认皮肤」急救入口。
   const [pendingDreamSkinCommunity, setPendingDreamSkinCommunity] = useState("");
@@ -1225,14 +1223,6 @@ export function App() {
     if (result) {
       setLogs(result);
       showResultNotice(t("日志清理"), result, { silentSuccess: false });
-    }
-  };
-
-  const refreshDiagnostics = async (silent = false) => {
-    const result = await run(() => call<DiagnosticsResult>("copy_diagnostics"));
-    if (result) {
-      setDiagnostics(result);
-      if (!silent) showResultNotice(t("诊断已生成"), result, { silentSuccess: true });
     }
   };
 
@@ -3094,10 +3084,8 @@ export function App() {
       switchPureApiMode,
       refreshLogs,
       clearLogs,
-      refreshDiagnostics,
       showMessage: async (title: string, message: string, status?: Status) => showNotice(title, message, status),
       copyLogs: () => copyText(logs?.text ?? "", t("日志已复制。")),
-      copyDiagnostics: () => copyText(diagnostics?.report ?? "", t("诊断报告已复制。")),
       goLogs: () => { setSettingsFocus("app-settings-logs"); return navigate("settings"); },
       checkHealth: async () => {
         await Promise.all([refreshOverview(true), refreshWatcher(true)]);
@@ -3151,12 +3139,11 @@ export function App() {
   useEffect(() => {
     if (settingsFocus) setSettingsSections(settingsSectionsFor(settingsFocus));
   }, [settingsFocus]);
-  // 「日志与诊断」分类显示时才读日志和诊断报告（诊断在后端还要再读一遍概览）。
+  // 「日志」分类显示时才读日志。
   const settingsLogsShown = route === "settings" && settingsSections.includes("app-settings-logs");
   useEffect(() => {
     if (!settingsLogsShown) return;
     void refreshLogs(true);
-    void refreshDiagnostics(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settingsLogsShown]);
   useEffect(() => {
@@ -4031,7 +4018,6 @@ export function App() {
                   updateDownload={updateDownload}
                   updateInstallProgress={updateInstallProgress}
                   logs={logs}
-                  diagnostics={diagnostics}
                   actions={actions}
                 />
               </div>

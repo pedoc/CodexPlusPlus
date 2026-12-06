@@ -1,16 +1,11 @@
-use anyhow::{Context, bail};
-use futures_util::StreamExt;
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::user_scripts::UserScriptManager;
 
 pub const DEFAULT_MARKET_INDEX_URL: &str =
     "https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlusScriptMarket/main/index.json";
-const MARKET_HOST: &str = "raw.githubusercontent.com";
-const MARKET_PATH_PREFIX: &str = "/BigPizzaV3/CodexPlusPlusScriptMarket/main/";
-const MAX_MARKET_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// 官方拓展的仓库所有者。精选清单里标了 `official` 的条目，仓库也必须属于这里列出的账号或组织，
 /// 才显示「官方」：清单写错或被误改时，别人的仓库也拿不到官方徽章。
@@ -94,9 +89,6 @@ pub struct MarketScript {
     #[serde(default)]
     pub homepage: String,
     pub script_url: String,
-    /// 清单里的脚本内容 SHA-256；安装后用于核对本地文件未被改过。
-    #[serde(default)]
-    pub sha256: String,
     /// 清单里的可选字段，详情页展示用；老条目没有则为空。
     #[serde(default)]
     pub requirements: Vec<String>,
@@ -145,40 +137,27 @@ pub fn parse_market_manifest(raw: Value) -> anyhow::Result<ScriptMarketManifest>
 
 /// 脚本市场固定访问 GitHub raw，必须走系统代理 / 环境变量代理，
 /// 否则需要代理的网络里会一直连不上（#1329 / #1339）。
-/// 重定向只允许跳到受信任的市场地址，避免清单里的链接把请求带到任意主机。
 fn market_http_client(url: &str) -> anyhow::Result<reqwest::Client> {
-    crate::http_client::proxied_client_for_url_with_redirect(
+    crate::http_client::proxied_client_for_url_with_timeouts(
         "CodexPlusPlus/script-market",
         url,
         MARKET_CONNECT_TIMEOUT,
         MARKET_TOTAL_TIMEOUT,
-        reqwest::redirect::Policy::custom(|attempt| {
-            if validate_market_url(attempt.url().as_str()).is_ok() {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }),
     )
     .context("无法建立脚本市场连接")
 }
 
 pub async fn fetch_market_manifest(url: &str) -> anyhow::Result<ScriptMarketManifest> {
-    let url = validate_market_url(url)?;
-    fetch_market_manifest_from(url).await
-}
-
-async fn fetch_market_manifest_from(url: reqwest::Url) -> anyhow::Result<ScriptMarketManifest> {
-    let response = market_http_client(url.as_str())?
-        .get(url.clone())
+    let raw = market_http_client(url)?
+        .get(url)
         .send()
         .await
         .with_context(|| format!("failed to request script market index {url}"))?
         .error_for_status()
-        .with_context(|| format!("script market index returned an error status {url}"))?;
-    let bytes = read_limited_response(response).await?;
-    let raw =
-        serde_json::from_slice(&bytes).context("failed to decode script market index JSON")?;
+        .with_context(|| format!("script market index returned an error status {url}"))?
+        .json::<Value>()
+        .await
+        .context("failed to decode script market index JSON")?;
     parse_market_manifest(raw)
 }
 
@@ -187,52 +166,26 @@ async fn fetch_market_manifest_from(url: reqwest::Url) -> anyhow::Result<ScriptM
 pub const MARKET_SCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 pub async fn download_script(url: &str) -> anyhow::Result<Vec<u8>> {
-    let url = validate_market_url(url)?;
-    download_script_from(url).await
-}
-
-async fn download_script_from(url: reqwest::Url) -> anyhow::Result<Vec<u8>> {
-    let response = market_http_client(url.as_str())?
-        .get(url.clone())
+    let mut response = market_http_client(url)?
+        .get(url)
         .send()
         .await
         .with_context(|| format!("failed to request script {url}"))?
         .error_for_status()
         .with_context(|| format!("script download returned an error status {url}"))?;
-    read_limited_response(response).await
-}
-
-fn validate_market_url(url: &str) -> anyhow::Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(url).context("script market URL is invalid")?;
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some(MARKET_HOST)
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || !parsed.path().starts_with(MARKET_PATH_PREFIX)
-    {
-        bail!("script market URL is outside the trusted repository");
+    let too_large = || anyhow::anyhow!("脚本超过 {} MiB 的大小上限，没有安装：{url}", MARKET_SCRIPT_MAX_BYTES / 1024 / 1024);
+    if response.content_length().is_some_and(|length| length > MARKET_SCRIPT_MAX_BYTES as u64) {
+        return Err(too_large());
     }
-    Ok(parsed)
-}
-
-async fn read_limited_response(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_MARKET_RESPONSE_BYTES)
-    {
-        bail!("script market response exceeds the size limit");
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("failed to read script market response")?;
-        let next_length = bytes.len().saturating_add(chunk.len());
-        if next_length > MAX_MARKET_RESPONSE_BYTES as usize {
-            bail!("script market response exceeds the size limit");
+    // 边读边数：服务器不报长度（分块传输）或报小了，也不会读过上限。
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("failed to read script download body")? {
+        if body.len() + chunk.len() > MARKET_SCRIPT_MAX_BYTES {
+            return Err(too_large());
         }
-        bytes.extend_from_slice(&chunk);
+        body.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok(body)
 }
 
 pub fn install_market_script_content(
@@ -240,7 +193,6 @@ pub fn install_market_script_content(
     script: &MarketScript,
     content: &[u8],
 ) -> anyhow::Result<()> {
-    verify_script_sha256(&script.sha256, content)?;
     let path = manager.user_script_path_for_market_id(&script.id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
@@ -250,20 +202,9 @@ pub fn install_market_script_content(
             )
         })?;
     }
-    let previous_content = std::fs::read(&path).ok();
     crate::settings::atomic_write(&path, content)
         .with_context(|| format!("failed to write script {}", path.display()))?;
-    if let Err(error) = manager.record_market_install(script) {
-        match previous_content {
-            Some(previous) => {
-                let _ = crate::settings::atomic_write(&path, &previous);
-            }
-            None => {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-        return Err(error);
-    }
+    manager.record_market_install(script)?;
     Ok(())
 }
 
@@ -473,18 +414,6 @@ fn parse_market_package(raw: &Value) -> Option<MarketPackage> {
     })
 }
 
-pub(crate) fn verify_script_sha256(expected: &str, content: &[u8]) -> anyhow::Result<()> {
-    let expected = expected.trim();
-    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("market script is missing a valid SHA-256 checksum");
-    }
-    let actual = format!("{:x}", Sha256::digest(content));
-    if !actual.eq_ignore_ascii_case(expected) {
-        bail!("market script checksum verification failed");
-    }
-    Ok(())
-}
-
 /// 最近一次成功拉到的清单。精选栏、社区栏的下架过滤都用它；10 分钟内不重复拉，拉失败时退回它。
 static MANIFEST_CACHE: std::sync::Mutex<Option<(std::time::Instant, ScriptMarketManifest)>> = std::sync::Mutex::new(None);
 const MANIFEST_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -591,7 +520,6 @@ fn parse_market_script(raw: Value) -> Option<MarketScript> {
     let name = required_string(&raw, "name")?;
     let version = required_string(&raw, "version")?;
     let script_url = required_string(&raw, "script_url")?;
-    let sha256 = required_sha256(&raw)?;
     Some(MarketScript {
         id,
         name,
@@ -613,7 +541,6 @@ fn parse_market_script(raw: Value) -> Option<MarketScript> {
             .unwrap_or_default(),
         homepage: optional_string(&raw, "homepage"),
         script_url,
-        sha256,
         requirements: string_list(&raw, "requirements"),
         limitations: string_list(&raw, "limitations"),
         icon: optional_string(&raw, "icon"),
@@ -629,12 +556,6 @@ fn market_script_updated_at(raw: &Value) -> String {
         .map(|key| optional_string(raw, key))
         .find(|value| !value.is_empty())
         .unwrap_or_default()
-}
-
-fn required_sha256(raw: &Value) -> Option<String> {
-    let value = required_string(raw, "sha256")?;
-    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| value.to_ascii_lowercase())
 }
 
 /// 取字符串数组字段，去掉空项。清单里 requirements/limitations 都是可选的。
@@ -667,123 +588,4 @@ fn optional_string(raw: &Value, key: &str) -> String {
         .map(str::trim)
         .unwrap_or_default()
         .to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn market_urls_are_limited_to_the_trusted_repository() {
-        assert!(validate_market_url(DEFAULT_MARKET_INDEX_URL).is_ok());
-        assert!(validate_market_url("https://example.com/index.json").is_err());
-        assert!(
-            validate_market_url("https://raw.githubusercontent.com/Other/Repo/main/index.json")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn script_checksum_is_required_and_verified() {
-        let content = b"window.demo = true;";
-        let checksum = format!("{:x}", Sha256::digest(content));
-        assert!(verify_script_sha256(&checksum, content).is_ok());
-        assert!(verify_script_sha256("", content).is_err());
-        assert!(verify_script_sha256(&"0".repeat(64), content).is_err());
-    }
-
-    // 市场请求必须走统一代理客户端，但回环地址不能被代理吞掉。URL 白名单只拦公网地址，
-    // 这里直接测内部取数函数，覆盖上游对本地 wiremock 的同类用例。
-    fn loopback_url(server: &wiremock::MockServer, path: &str) -> reqwest::Url {
-        reqwest::Url::parse(&format!("{}{path}", server.uri())).unwrap()
-    }
-
-    #[tokio::test]
-    async fn market_manifest_fetch_reads_index_through_the_shared_client() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/index.json"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "version": 2,
-                "scripts": [{
-                    "id": "demo",
-                    "name": "Demo",
-                    "version": "1.0.0",
-                    "script_url": "https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlusScriptMarket/main/demo.js",
-                    "sha256": "a".repeat(64),
-                }],
-            })))
-            .mount(&server)
-            .await;
-
-        let manifest = fetch_market_manifest_from(loopback_url(&server, "/index.json"))
-            .await
-            .unwrap();
-        assert_eq!(manifest.version, 2);
-        assert_eq!(manifest.scripts.len(), 1);
-        assert_eq!(manifest.scripts[0].id, "demo");
-    }
-
-    #[tokio::test]
-    async fn market_manifest_fetch_error_keeps_status_context() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/index.json"))
-            .respond_with(wiremock::ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-
-        let error = fetch_market_manifest_from(loopback_url(&server, "/index.json"))
-            .await
-            .unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("script market index returned an error status"));
-        assert!(message.contains("404"));
-    }
-
-    #[tokio::test]
-    async fn market_script_download_returns_body_and_rejects_oversized_bodies() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/demo.js"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_string("console.log('ok');"),
-            )
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/huge.js"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![
-                b'a';
-                MARKET_SCRIPT_MAX_BYTES + 1
-            ]))
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/edge.js"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![
-                b'a';
-                MARKET_SCRIPT_MAX_BYTES
-            ]))
-            .mount(&server)
-            .await;
-
-        assert_eq!(
-            download_script_from(loopback_url(&server, "/demo.js"))
-                .await
-                .unwrap(),
-            b"console.log('ok');"
-        );
-        let error = download_script_from(loopback_url(&server, "/huge.js"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("size limit"), "{error:#}");
-        assert_eq!(
-            download_script_from(loopback_url(&server, "/edge.js"))
-                .await
-                .unwrap()
-                .len(),
-            MARKET_SCRIPT_MAX_BYTES
-        );
-    }
 }

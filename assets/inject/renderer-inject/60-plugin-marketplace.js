@@ -1010,45 +1010,8 @@
     sessionRows().forEach(installThreadIdBadge);
   }
 
-  function codexPlusDiagnosticPayload(event, detail) {
-    return {
-      event,
-      detail: detail || {},
-      helperBase,
-      hasBridge: !!window.__codexSessionDeleteBridge,
-      location: window.location?.href || "",
-      userAgent: navigator.userAgent || "",
-      timestamp: new Date().toISOString(),
-    };
-  }
-
-  async function sendCodexPlusDiagnostic(event, detail) {
-    const payload = codexPlusDiagnosticPayload(event, detail);
-    if (window.__CODEX_PLUS_TEST_SERVICE_TIER__) {
-      window.__codexPlusServiceTierTestDiagnostics = window.__codexPlusServiceTierTestDiagnostics || [];
-      window.__codexPlusServiceTierTestDiagnostics.push(payload);
-      return;
-    }
-    if (window.__codexSessionDeleteBridge) {
-      try {
-        const response = await window.__codexSessionDeleteBridge("/diagnostics/log", payload);
-        if (response?.status === "ok") return;
-      } catch (_) {}
-    }
-    const body = JSON.stringify(payload);
-    try {
-      if (navigator.sendBeacon) {
-        const blob = new Blob([body], { type: "application/json" });
-        if (navigator.sendBeacon(`${helperBase}/diagnostics/log`, blob)) return;
-      }
-    } catch (_) {}
-    fetch(`${helperBase}/diagnostics/log`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body,
-      keepalive: true,
-    }).catch(() => {});
-  }
+  // 诊断上报通道已移除；保留空实现，现有调用点无需逐个改动。
+  function sendCodexPlusDiagnostic() {}
 
   sendCodexPlusDiagnostic("script_loaded", {
     version: codexPlusVersion,

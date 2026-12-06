@@ -328,12 +328,6 @@ async fn run_weixin_connect_with_jiajia(
     if config.token.is_empty() {
         bail!("请先扫码登录微信");
     }
-    if config.allow_from.is_empty() {
-        bail!("请先配置微信允许的联系人 ID，不能留空");
-    }
-    if config.sandbox == "danger-full-access" {
-        bail!("微信远程连接不允许使用 danger-full-access 沙箱");
-    }
     let work_dir = connection_work_dir(&config, &crate::paths::default_app_state_dir())?;
 
     update_status(&status, &config, |current| {
@@ -992,12 +986,12 @@ fn weixin_failure_reply(error: &str) -> String {
 
 fn is_allowed_peer(allow_from: &str, peer: &str) -> bool {
     let allow_from = allow_from.trim();
-    !allow_from.is_empty()
-        && (allow_from == "*"
-            || allow_from
-                .split(',')
-                .map(str::trim)
-                .any(|allowed| !allowed.is_empty() && allowed == peer))
+    allow_from.is_empty()
+        || allow_from == "*"
+        || allow_from
+            .split(',')
+            .map(str::trim)
+            .any(|allowed| !allowed.is_empty() && allowed == peer)
 }
 
 /// 模型流量若走本地代理（config.toml 的 openai_base_url 指向 127.0.0.1，
@@ -1424,12 +1418,8 @@ mod tests {
     }
 
     #[test]
-    fn allow_from_requires_an_explicit_peer_or_wildcard() {
-        assert!(!is_allowed_peer("", "a@im.wechat"));
-    }
-
-    #[test]
     fn allow_from_supports_wildcard_and_comma_separated_ids() {
+        assert!(is_allowed_peer("", "a@im.wechat"));
         assert!(is_allowed_peer("*", "a@im.wechat"));
         assert!(is_allowed_peer("a@im.wechat, b@im.wechat", "b@im.wechat"));
         assert!(!is_allowed_peer("a@im.wechat", "b@im.wechat"));
@@ -1549,7 +1539,6 @@ mod tests {
         let config = WeixinConnectConfig {
             base_url: server.uri(),
             token: "test-token".into(),
-            allow_from: "*".into(),
             work_dir: directory.path().display().to_string(),
             ..WeixinConnectConfig::default()
         };
@@ -1604,7 +1593,6 @@ mod tests {
         let config = WeixinConnectConfig {
             base_url: server.uri(),
             token: "test-token".into(),
-            allow_from: "*".into(),
             work_dir: directory.path().display().to_string(),
             ..WeixinConnectConfig::default()
         };
@@ -1667,7 +1655,6 @@ mod tests {
         let config = WeixinConnectConfig {
             base_url: server.uri(),
             token: "test-token".into(),
-            allow_from: "*".into(),
             work_dir: directory.path().display().to_string(),
             ..WeixinConnectConfig::default()
         };
