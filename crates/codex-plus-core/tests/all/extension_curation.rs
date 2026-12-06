@@ -19,8 +19,7 @@ const INDEX: &str = r#"{
       "id": "relay-balance",
       "name": "Relay \"Balance\" {x}",
       "version": "0.3.7",
-      "script_url": "https://example.com/a.js",
-      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "script_url": "https://example.com/a.js"
     }
   ],
   "blocked": []

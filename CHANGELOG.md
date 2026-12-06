@@ -1,5 +1,20 @@
 # 更新日志
 
+## 2.9.9 - 2026-12-06
+
+本次把 fork 的差异收敛到最小：除 Windows-only 发布、去广告、去诊断报告与推荐链接外，应用侧实现与上游 2.9.7（`57508abc`）保持一致。
+
+### 变更
+
+- **应用侧加固对齐上游**：更新器恢复上游实现（不再做额外的 SHA-256 与可信 `latest.json` 复验）；脚本市场恢复上游实现（不再做 SHA-256 / 白名单校验）；微信 `allow_from` 恢复上游语义（留空表示不限制）；helper Origin 校验恢复上游实现。
+- **移除诊断报告**：删除 `copy_diagnostics` 命令、设置页「诊断报告」卡片与「日志与诊断」分类（侧栏改为「日志」）；移除 helper 的 `/diagnostics/log` 直连 HTTP 入口和注入脚本的诊断上报通道。本地错误日志、配置体检、供应商诊断保留。
+- **移除推荐/返利链接**：供应商预设中的 BigModel `?ic=…`、SiliconFlow `/i/…` 邀请码，以及内置 Dream Skin 主题中的 Passion8 `?aff=…` 推广字段。
+
+### 保留
+
+- Release 仅构建 Windows（x64 / arm64），`latest.json` 与更新源指向 `pedoc/CodexPlusPlus`。
+- 上游远程广告与遥测入口继续置空；删除会话时仍拒绝 Codex home 之外的 rollout。
+
 ## 2.9.8 - 2026-12-06
 
 本次为上游 2.9.7 同步版（fork 发布）：合并 `BigPizzaV3/CodexPlusPlus` v2.9.7（`57508abc`）的 Computer Use 扩展、Antigravity (T3 Code) 接入、聚合网关与用量历史修复等全部更新；发布渠道收敛为 Windows（x64 / arm64），并保持 fork 的加固与无广告策略。

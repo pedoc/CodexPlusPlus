@@ -700,7 +700,6 @@ pub fn run() {
             commands::clear_logs,
             commands::scan_agent_cache,
             commands::clean_agent_cache,
-            commands::copy_diagnostics,
             commands::export_settings,
             commands::preview_import_settings,
             commands::set_settings_path,

@@ -1372,13 +1372,6 @@ impl DefaultLaunchHooks {
     }
 }
 
-fn helper_origin_allowed(origin: &str) -> bool {
-    matches!(
-        origin.trim(),
-        "app://-" | "app://-/" | "http://tauri.localhost" | "https://tauri.localhost"
-    )
-}
-
 fn helper_bind_host() -> String {
     std::env::var("CODEX_PLUS_HELPER_BIND")
         .ok()
@@ -2381,29 +2374,6 @@ pub(crate) async fn handle_helper_connection_on(
     let request_content_encoding = header_value_from_headers(&request_headers, "content-encoding");
     let remote_addr_text = remote_addr.map(|addr| addr.to_string());
 
-    let request_origin = header_value_from_headers(&request_headers, "origin");
-    // claude 拓展接口自己会在路由处理里拒绝任何带 Origin 的请求（返回统一的 ok/code 错误体），
-    // 这里放行让它按自己的协议应答；其它 helper 接口仍按白名单一律拒绝网页。
-    if !path.starts_with(crate::claude_page_host::ROUTE_PREFIX)
-        && request_origin
-            .as_deref()
-            .is_some_and(|origin| !helper_origin_allowed(origin))
-    {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "status": "failed",
-            "message": "helper origin not allowed"
-        }))?;
-        write_http_response(
-            &mut stream,
-            "403 Forbidden",
-            "application/json; charset=utf-8",
-            &body,
-        )
-        .await?;
-        stream.shutdown().await?;
-        return Ok(());
-    }
-
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "helper.request",
         serde_json::json!({
@@ -2711,32 +2681,6 @@ pub(crate) async fn handle_helper_connection_on(
             }))?,
             "application/json; charset=utf-8".to_string(),
             "helper.proxy_status_ok",
-        )
-    } else if path == "/diagnostics/log" && matches!(method, "POST" | "OPTIONS") {
-        if method == "POST" {
-            let detail =
-                serde_json::from_str::<serde_json::Value>(&request_body).unwrap_or_else(|error| {
-                    serde_json::json!({
-                        "parse_error": error.to_string(),
-                        "raw": request_body
-                    })
-                });
-            let event = detail
-                .get("event")
-                .and_then(serde_json::Value::as_str)
-                .map(sanitize_diagnostic_event)
-                .unwrap_or_else(|| "event".to_string());
-            let _ =
-                crate::diagnostic_log::append_diagnostic_log(&format!("renderer.{event}"), detail);
-        }
-        (
-            "200 OK".to_string(),
-            serde_json::to_vec(&serde_json::json!({
-                "status": "ok",
-                "message": "日志已记录"
-            }))?,
-            "application/json; charset=utf-8".to_string(),
-            "helper.diagnostics_log_ok",
         )
     } else if path == "/dream-skin/image" && matches!(method, "GET" | "OPTIONS") {
         if method == "OPTIONS" {
@@ -6791,24 +6735,6 @@ pub(crate) fn header_value_from_headers(headers: &str, header_name: &str) -> Opt
         .filter(|value| !value.is_empty())
 }
 
-fn sanitize_diagnostic_event(event: &str) -> String {
-    let sanitized = event
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    if sanitized.is_empty() {
-        "event".to_string()
-    } else {
-        sanitized
-    }
-}
-
 pub fn build_codex_arguments(debug_port: u16, extra_args: &[String]) -> Vec<String> {
     let mut args = vec![
         format!("--remote-debugging-port={debug_port}"),
@@ -9252,13 +9178,6 @@ mod tests {
         assert_eq!(backoff.consecutive_attempts, 0, "持续健康满阈值后应清零");
         assert!(backoff.healthy_since.is_none());
         assert!(backoff.ready(restart + reset_after));
-    }
-
-    #[test]
-    fn helper_origin_allowlist_rejects_untrusted_websites() {
-        assert!(helper_origin_allowed("app://-/"));
-        assert!(helper_origin_allowed("http://tauri.localhost"));
-        assert!(!helper_origin_allowed("https://evil.example"));
     }
 
     #[test]

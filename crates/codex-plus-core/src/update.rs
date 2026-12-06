@@ -1,11 +1,9 @@
 use std::path::{Path, PathBuf};
-
-use anyhow::Context;
 use std::time::{Duration, Instant};
+
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 #[cfg(any(target_os = "macos", test))]
 pub mod macos;
@@ -15,9 +13,6 @@ pub const DEFAULT_LATEST_JSON_URL: &str =
     "https://github.com/pedoc/CodexPlusPlus/releases/latest/download/latest.json";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
-const TRUSTED_RELEASE_OWNER: &str = "pedoc";
-const TRUSTED_RELEASE_REPOSITORY: &str = "CodexPlusPlus";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAsset {
@@ -32,8 +27,6 @@ pub struct Release {
     pub body: String,
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
-    #[serde(default)]
-    pub asset_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -120,23 +113,6 @@ pub fn release_from_github_payload(payload: &Value) -> anyhow::Result<Release> {
         })
         .collect::<Vec<_>>();
     let selected = select_update_asset(&assets);
-    let asset_sha256 = selected.as_ref().and_then(|asset| {
-        payload
-            .get("assets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|candidate| {
-                candidate.get("name").and_then(Value::as_str) == Some(asset.name.as_str())
-            })
-            .and_then(|candidate| {
-                candidate
-                    .get("digest")
-                    .or_else(|| candidate.get("sha256"))
-                    .and_then(Value::as_str)
-                    .and_then(normalize_sha256)
-            })
-    });
     Ok(Release {
         version,
         url: payload
@@ -151,7 +127,6 @@ pub fn release_from_github_payload(payload: &Value) -> anyhow::Result<Release> {
             .to_string(),
         asset_name: selected.as_ref().map(|asset| asset.name.clone()),
         asset_url: selected.map(|asset| asset.browser_download_url),
-        asset_sha256,
     })
 }
 
@@ -178,23 +153,6 @@ pub fn release_from_latest_json_payload(payload: &Value) -> anyhow::Result<Relea
         })
         .collect::<Vec<_>>();
     let selected = select_update_asset(&assets);
-    let asset_sha256 = selected.as_ref().and_then(|asset| {
-        payload
-            .get("assets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|candidate| {
-                candidate.get("name").and_then(Value::as_str) == Some(asset.name.as_str())
-            })
-            .and_then(|candidate| {
-                candidate
-                    .get("sha256")
-                    .or_else(|| candidate.get("digest"))
-                    .and_then(Value::as_str)
-                    .and_then(normalize_sha256)
-            })
-    });
     Ok(Release {
         version,
         url: payload
@@ -212,18 +170,11 @@ pub fn release_from_latest_json_payload(payload: &Value) -> anyhow::Result<Relea
             .to_string(),
         asset_name: selected.as_ref().map(|asset| asset.name.clone()),
         asset_url: selected.map(|asset| asset.browser_download_url),
-        asset_sha256,
     })
 }
 
 pub fn select_update_asset(assets: &[(String, String)]) -> Option<ReleaseAsset> {
     select_update_asset_by(assets, platform_asset_rank)
-}
-
-fn normalize_sha256(value: &str) -> Option<String> {
-    let value = value.trim().strip_prefix("sha256:").unwrap_or(value.trim());
-    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| value.to_ascii_lowercase())
 }
 
 /// 按给定的打分函数挑附件：分数越小越好，2 及以上视为不可用，同分时先出现者胜。
@@ -249,77 +200,6 @@ fn select_update_asset_by(
         name: name.to_string(),
         browser_download_url: url.to_string(),
     })
-}
-
-fn validate_release_asset(release: &Release) -> anyhow::Result<()> {
-    let name = release
-        .asset_name
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("没有可下载的 Release asset"))?;
-    if platform_asset_rank(&name.to_ascii_lowercase()) >= 2 {
-        anyhow::bail!("Release asset 不匹配当前平台：{name}");
-    }
-    let url = release
-        .asset_url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("没有可下载的 Release asset URL"))?;
-    let parsed = reqwest::Url::parse(url).context("Release asset URL 格式无效")?;
-    let segments = parsed
-        .path_segments()
-        .map(|segments| segments.collect::<Vec<_>>())
-        .unwrap_or_default();
-    let expected_tag = release.version.trim();
-    let expected_path = [
-        TRUSTED_RELEASE_OWNER,
-        TRUSTED_RELEASE_REPOSITORY,
-        "releases",
-        "download",
-        expected_tag,
-        name,
-    ];
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some("github.com")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || segments != expected_path
-    {
-        anyhow::bail!("Release asset URL 不属于受信任的 Codex++ GitHub release");
-    }
-    if normalize_sha256(release.asset_sha256.as_deref().unwrap_or_default()).is_none() {
-        anyhow::bail!("Release asset 缺少有效的 SHA-256 校验值");
-    }
-    Ok(())
-}
-
-fn verify_release_checksum(release: &Release, bytes: &[u8]) -> anyhow::Result<()> {
-    let expected = release
-        .asset_sha256
-        .as_deref()
-        .and_then(normalize_sha256)
-        .ok_or_else(|| anyhow::anyhow!("Release asset 缺少有效的 SHA-256 校验值"))?;
-    let actual = format!("{:x}", Sha256::digest(bytes));
-    if actual != expected {
-        anyhow::bail!("Release asset SHA-256 校验失败");
-    }
-    Ok(())
-}
-
-fn verify_release_checksum_file(release: &Release, path: &Path) -> anyhow::Result<()> {
-    let expected = release
-        .asset_sha256
-        .as_deref()
-        .and_then(normalize_sha256)
-        .ok_or_else(|| anyhow::anyhow!("Release asset 缺少有效的 SHA-256 校验值"))?;
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("打开已下载的安装包失败：{}", path.display()))?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
-        .with_context(|| format!("读取已下载的安装包失败：{}", path.display()))?;
-    let actual = format!("{:x}", hasher.finalize());
-    if actual != expected {
-        anyhow::bail!("Release asset SHA-256 校验失败");
-    }
-    Ok(())
 }
 
 pub async fn fetch_latest_release(latest_json_url: &str) -> anyhow::Result<Release> {
@@ -363,13 +243,9 @@ pub async fn perform_update_with_progress<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    validate_release_asset(release)?;
     // 后台已经下好（「有可用更新时自动下载」）就直接用，不再下载一遍。
     let (installer_path, downloaded_bytes, total_bytes) = match downloaded_installer(release, download_dir) {
-        Some((path, bytes)) => {
-            verify_release_checksum_file(release, &path)?;
-            (path, bytes, Some(bytes))
-        }
+        Some((path, bytes)) => (path, bytes, Some(bytes)),
         None => download_release_asset_with_progress(release, download_dir, &mut on_progress).await?,
     };
 
@@ -430,9 +306,7 @@ pub async fn download_update_with_progress<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    validate_release_asset(release)?;
     if let Some((path, _)) = downloaded_installer(release, download_dir) {
-        verify_release_checksum_file(release, &path)?;
         return Ok(path);
     }
     let (path, _, _) = download_release_asset_with_progress(release, download_dir, &mut on_progress).await?;
@@ -512,9 +386,6 @@ where
     // 用流式读取替代 response.bytes()，让 UI 能拿到真实下载字节数；
     // 仍先把完整安装包收集到内存，写盘行为与旧实现保持一致。
     let total_bytes = response.content_length();
-    if total_bytes.is_some_and(|length| length > MAX_UPDATE_DOWNLOAD_BYTES) {
-        anyhow::bail!("下载安装包超过大小限制");
-    }
     on_progress(UpdateProgress {
         stage: UpdateStage::Downloading,
         downloaded_bytes: 0,
@@ -544,9 +415,6 @@ where
             }
         };
         downloaded_bytes += chunk.len() as u64;
-        if downloaded_bytes > MAX_UPDATE_DOWNLOAD_BYTES {
-            anyhow::bail!("下载安装包超过大小限制");
-        }
         bytes.extend_from_slice(&chunk);
         let percent = total_bytes
             .filter(|total| *total > 0)
@@ -564,7 +432,6 @@ where
             });
         }
     }
-    verify_release_checksum(release, &bytes)?;
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "update.download.completed",
         json!({
@@ -1070,7 +937,6 @@ mod tests {
             body: String::new(),
             asset_name: Some("CodexPlusPlus-9.9.9-windows-x64-setup.exe".to_string()),
             asset_url: Some(format!("http://{address}/installer.exe")),
-            asset_sha256: Some(format!("{:x}", Sha256::digest(&body))),
         };
         let directory = tempfile::tempdir().unwrap();
         let observed = Arc::new(Mutex::new(Vec::<UpdateProgress>::new()));

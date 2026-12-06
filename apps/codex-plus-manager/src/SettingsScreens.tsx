@@ -8,7 +8,7 @@ import { ConfigDoctorPanel } from "./ConfigDoctorPanel";
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import { DisplaySettings } from "./DisplaySettings";
-import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "./log-view-model";
+import { filterLogEntries, formatLogTime, parseLogText } from "./log-view-model";
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
@@ -19,7 +19,6 @@ import type {
   Actions,
   AutoTakeoverResult,
   BackendSettings,
-  DiagnosticsResult,
   LogsResult,
   OverviewResult,
   SettingsResult,
@@ -512,7 +511,6 @@ export function AboutScreen({
   updateDownload = null,
   updateInstallProgress,
   logs,
-  diagnostics,
   actions,
   form,
   onFormChange,
@@ -527,7 +525,6 @@ export function AboutScreen({
   updateDownload?: UpdateDownloadState | null;
   updateInstallProgress: TaskProgress;
   logs: LogsResult | null;
-  diagnostics: DiagnosticsResult | null;
   actions: Actions;
 }) {
   const version = overview?.current_version ?? update?.currentVersion ?? "-";
@@ -627,7 +624,6 @@ export function AboutScreen({
         </CxSection>
       </div> : null}
       {shown("app-settings-logs") ? <div className="cx-set-group" id="app-settings-logs"><LogsPanel logs={logs} actions={actions} /></div> : null}
-      {shown("app-settings-diagnostics") ? <div className="cx-set-group" id="app-settings-diagnostics"><DiagnosticsPanel diagnostics={diagnostics} actions={actions} /></div> : null}
     </>
   );
 }
@@ -936,39 +932,6 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
         {!shown.length ? <CxEmpty title={entries.length ? t("没有匹配的日志") : t("暂无日志。")} /> : null}
       </CxCard>
       {logs?.path ? <code className="cx-set-caption">{logs.path}</code> : null}
-    </CxSection>
-  );
-}
-
-function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsResult | null; actions: Actions }) {
-  // 先列关键信息，完整报告（反馈问题时复制给开发者）收在下面。
-  const report = diagnostics?.report ?? "";
-  const facts = useMemo(() => diagnosticFacts(report), [report]);
-  return (
-    <CxSection
-      aside={
-        <>
-          <button className="cx-secondary" onClick={() => void actions.copyDiagnostics()} type="button"><Copy />{t("复制报告")}</button>
-          <Menu>
-            <MenuItem onClick={() => void actions.refreshDiagnostics()}>{t("重新生成")}</MenuItem>
-          </Menu>
-        </>
-      }
-      title={<span title={t("包含版本、路径、设置和平台信息；反馈问题时点「复制报告」附上即可")}>{t("诊断报告")}</span>}
-    >
-      <CxCard className="cx-set-mono-card cx-diagnostic-card">
-        {facts.map((fact) => (
-          <CxRow key={fact.label} title={t(fact.label)}>
-            <span className="cx-diagnostic-value" data-tone={fact.tone} title={fact.value}>
-              {[fact.status ? t(fact.status) : "", fact.value ?? ""].filter(Boolean).join(" · ")}
-            </span>
-          </CxRow>
-        ))}
-        <details className="cx-set-disclosure" open={facts.length ? undefined : true}>
-          <summary>{t("完整报告")}</summary>
-          <Textarea aria-label={t("诊断报告")} className="log-view" readOnly title={t("包含版本、路径、设置和平台信息")} value={report || t("尚未生成诊断报告。")} />
-        </details>
-      </CxCard>
     </CxSection>
   );
 }

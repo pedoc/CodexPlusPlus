@@ -4,29 +4,91 @@ use codex_plus_core::script_market::{
 };
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const SCRIPT_SHA256: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-// fork 只信任官方市场仓库：本地回环、第三方域名和其它仓库的地址都要在发请求前拒绝。
-// 代理共享客户端、状态码上下文和大小上限的行为在 src/script_market.rs 的单元测试里覆盖。
+// 脚本市场改走统一代理客户端后（#1329 / #1339），回环地址仍需直连，
+// 即便进程里设置了 HTTPS_PROXY 也不能把本地请求送进代理。
 #[tokio::test]
-async fn market_urls_outside_the_trusted_repository_are_rejected_before_fetching() {
-    for url in [
-        "http://127.0.0.1:9/index.json",
-        "https://example.com/index.json",
-        "https://raw.githubusercontent.com/Other/Repo/main/index.json",
-    ] {
-        let index_error = fetch_market_manifest(url).await.unwrap_err();
-        assert!(
-            index_error.to_string().contains("outside the trusted repository"),
-            "{url}: {index_error:#}"
-        );
-        let script_error = download_script(url).await.unwrap_err();
-        assert!(
-            script_error.to_string().contains("outside the trusted repository"),
-            "{url}: {script_error:#}"
-        );
-    }
+async fn fetch_market_manifest_reads_index_through_shared_client() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/index.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "version": 2,
+            "updated_at": "2026-10-25",
+            "scripts": [{
+                "id": "demo",
+                "name": "Demo",
+                "version": "1.0.0",
+                "script_url": format!("{}/demo.js", server.uri()),
+            }],
+        })))
+        .mount(&server)
+        .await;
+
+    let manifest = fetch_market_manifest(&format!("{}/index.json", server.uri()))
+        .await
+        .unwrap();
+
+    assert_eq!(manifest.version, 2);
+    assert_eq!(manifest.scripts.len(), 1);
+    assert_eq!(manifest.scripts[0].id, "demo");
+}
+
+#[tokio::test]
+async fn fetch_market_manifest_error_keeps_status_context() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/index.json"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let error = fetch_market_manifest(&format!("{}/index.json", server.uri()))
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+
+    assert!(message.contains("script market index returned an error status"));
+    assert!(message.contains("404"));
+}
+
+#[tokio::test]
+async fn download_script_returns_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/demo.js"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("console.log('ok');"))
+        .mount(&server)
+        .await;
+
+    let body = download_script(&format!("{}/demo.js", server.uri()))
+        .await
+        .unwrap();
+
+    assert_eq!(body, b"console.log('ok');");
+}
+
+/// 单文件脚本有大小上限：超了不读完、不安装。
+#[tokio::test]
+async fn download_script_rejects_oversized_bodies() {
+    let server = MockServer::start().await;
+    let limit = codex_plus_core::script_market::MARKET_SCRIPT_MAX_BYTES;
+    Mock::given(method("GET"))
+        .and(path("/huge.js"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'a'; limit + 1]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/edge.js"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'a'; limit]))
+        .mount(&server)
+        .await;
+
+    let error = download_script(&format!("{}/huge.js", server.uri())).await.unwrap_err();
+    assert!(error.to_string().contains("大小上限"), "{error:#}");
+    assert_eq!(download_script(&format!("{}/edge.js", server.uri())).await.unwrap().len(), limit);
 }
 
 // 市场清单逐条脚本的更新时间（#2781）：兼容 updated_at / updatedAt，缺省为空，
@@ -42,7 +104,6 @@ fn market_script_updated_at_is_parsed_and_forwarded() {
                 "name": "Snake",
                 "version": "1.0.0",
                 "script_url": "https://example.com/snake.js",
-                "sha256": SCRIPT_SHA256,
                 "updated_at": " 2026-10-20T08:00:00Z ",
             },
             {
@@ -50,7 +111,6 @@ fn market_script_updated_at_is_parsed_and_forwarded() {
                 "name": "Camel",
                 "version": "1.0.0",
                 "script_url": "https://example.com/camel.js",
-                "sha256": SCRIPT_SHA256,
                 "updatedAt": "2026-09-01",
             },
             {
@@ -58,7 +118,6 @@ fn market_script_updated_at_is_parsed_and_forwarded() {
                 "name": "Legacy",
                 "version": "1.0.0",
                 "script_url": "https://example.com/legacy.js",
-                "sha256": SCRIPT_SHA256,
             },
         ],
     }))
@@ -90,7 +149,7 @@ fn curated_packages_blocked_list_and_official_owner_check() {
     let manifest = parse_market_manifest(json!({
         "version": 2,
         "scripts": [
-            { "id": "old-script", "name": "老脚本", "version": "1.0.0", "script_url": "https://example.com/a.js", "sha256": SCRIPT_SHA256 },
+            { "id": "old-script", "name": "老脚本", "version": "1.0.0", "script_url": "https://example.com/a.js" },
             { "kind": "package", "id": "word-count", "name": "字数统计", "repo": "BigPizzaV3/codexpp-word-count", "tag": "v1.0.0", "sha": sha, "official": true },
             { "kind": "package", "id": "fake-official", "name": "假官方", "repo": "mallory/codexpp-fake", "sha": sha, "official": true },
             { "kind": "package", "id": "bad-sha", "name": "坏 sha", "repo": "alice/x", "sha": "main" },

@@ -768,10 +768,6 @@ export type LogsResult = CommandResult<{
   fileSize: number;
 }>;
 
-export type DiagnosticsResult = CommandResult<{
-  report: string;
-}>;
-
 export type WatcherResult = CommandResult<{
   enabled: boolean;
   disabled_flag: string;
@@ -954,10 +950,8 @@ export type Actions = {
   switchPureApiMode: () => Promise<void>;
   refreshLogs: () => Promise<void>;
   clearLogs: () => Promise<void>;
-  refreshDiagnostics: () => Promise<void>;
   showMessage: (title: string, message: string, status?: Status) => Promise<void>;
   copyLogs: () => Promise<void>;
-  copyDiagnostics: () => Promise<void>;
   goLogs: () => Promise<void>;
   setWatcherEnabled: (enabled: boolean) => Promise<void>;
   setWatcherStartMinimized: (minimized: boolean) => Promise<void>;

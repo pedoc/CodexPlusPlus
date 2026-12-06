@@ -676,7 +676,6 @@ async fn connect_loop_routes_owner_messages_to_jiajia_and_forwards_replies() {
         token: "fixture-token".into(),
         account_id: "loop-test".into(),
         linked_user_id: "me".into(),
-        allow_from: "me".into(),
         work_dir: fixture.dir.path().display().to_string(),
         ..Default::default()
     };

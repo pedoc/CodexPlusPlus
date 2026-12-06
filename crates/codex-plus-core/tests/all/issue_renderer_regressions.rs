@@ -14,7 +14,7 @@ fn run_fixture(mode: &str) {
 }
 
 #[test]
-fn diagnostic_bridge_success_stops_fallback_and_failures_try_once() {
+fn diagnostic_reporting_stays_disabled_in_inject_fragment() {
     run_fixture("--unit");
 }
 
