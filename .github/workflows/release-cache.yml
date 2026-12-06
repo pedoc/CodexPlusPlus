@@ -71,6 +71,8 @@ jobs:
 
   macos:
     name: macOS release deps (${{ matrix.target }})
+    # fork 只发布 Windows 产物，不再预热 macOS 发布缓存。
+    if: false
     runs-on: macos-15
     strategy:
       matrix:

@@ -218,9 +218,9 @@ gh run watch <run-id> --repo pedoc/CodexPlusPlus --exit-status
 必须成功的 job：
 
 - `windows-installer`
-- `macOS DMG (x64)`
-- `macOS DMG (arm64)`
-- `Upload static latest.json`
+- `Upload checksums, latest.json and publish`
+
+fork 只发布 Windows 产物，`macos-build`、`macos-dmg`、`linux-deb`、`linux-pacman` 已在本仓库工作流中停用。
 
 若失败：
 
@@ -242,11 +242,8 @@ gh release view v1.3.1 --repo pedoc/CodexPlusPlus \
 
 - `CodexPlusPlus-1.3.1-windows-x64-setup.exe`
 - `CodexPlusPlus-1.3.1-windows-x64.zip`
-- `CodexPlusPlus-1.3.1-macos-x64.dmg`
-- `CodexPlusPlus-1.3.1-macos-x64.zip`
-- `CodexPlusPlus-1.3.1-macos-arm64.dmg`
-- `CodexPlusPlus-1.3.1-macos-arm64.zip`
 - `latest.json`
+- Windows arm64 资产为 optional，补跑成功时可额外出现
 
 检查：
 
@@ -353,7 +350,7 @@ git push
 5. **`latest.json` 必须包含可独立验证的 SHA-256。** 不能只验证 URL 或文件名；updater 和 Scoop 都要使用同一已验证摘要。
 6. **用户明确安装的脚本和宿主自动行为要区分。** 宿主不应自动下载/执行远程市场脚本；用户主动安装后仍需保留完整性校验和运行时校验。
 7. **安全修复要单独提交。** 先做可审计的 upstream merge，再用独立提交修复安全发现，便于回溯、审查和回滚。
-8. **CI 不能只看 job 名称。** 必须验证 Windows、两个 macOS 架构、latest.json 和最终 Release asset digest。
+8. **CI 不能只看 job 名称。** 必须验证 Windows x64 安装包、ZIP、latest.json 和最终 Release asset digest；macOS / Linux job 在 fork 中已停用。
 
 ## 13. 完成记录模板
 

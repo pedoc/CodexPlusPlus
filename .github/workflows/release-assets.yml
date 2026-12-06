@@ -103,7 +103,7 @@ jobs:
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: ${{ matrix.runner }}
-    # arm64 不参与发布门槛（同 Linux .deb）：失败只少 arm64 附件，x64 / macOS 照常发布，事后补跑。
+    # arm64 不参与发布门槛：失败只少 arm64 附件，x64 照常发布，事后补跑。
     continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
@@ -233,7 +233,8 @@ jobs:
   # 现在各占一台 runner 并行编，产物交给 macos-dmg 合并、签名、公证。
   macos-build:
     needs: prepare
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    # fork 只发布 Windows 产物，且仓库没有 macOS 签名/公证凭据，跳过上游的 macOS 构建。
+    if: false
     name: macOS build (${{ matrix.target }})
     runs-on: macos-15
     strategy:
@@ -297,7 +298,8 @@ jobs:
 
   macos-dmg:
     needs: [prepare, macos-build]
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    # fork 只发布 Windows 产物，且仓库没有 macOS 签名/公证凭据，跳过上游的 macOS 打包。
+    if: false
     # 单个通用包（universal）同时支持 Intel 与 Apple Silicon，
     # 用户不必再自己判断架构，Release 也只多一个而不是两个产物。
     name: macOS DMG (universal)
@@ -452,7 +454,8 @@ jobs:
   # Linux .deb（#2820）。不参与发布门槛：失败只少这一个附件，Windows / macOS 照常发布。
   linux-deb:
     needs: prepare
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    # fork 只发布 Windows 产物，Linux 安装包不随 Release 提供。
+    if: false
     name: Linux DEB (Ubuntu 24.04, amd64)
     runs-on: ubuntu-24.04
     steps:
@@ -575,7 +578,8 @@ jobs:
   # Arch Linux pacman 包（#3344）。和 .deb 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
   linux-pacman:
     needs: prepare
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    # fork 只发布 Windows 产物，Linux 安装包不随 Release 提供。
+    if: false
     name: Linux pacman (Arch Linux, x86_64)
     timeout-minutes: 45
     # makepkg 明确拒绝以 root 运行，步骤因此在官方 Arch 容器里建普通用户；
@@ -717,10 +721,10 @@ jobs:
           const repo = process.env.REPO;
           const tag = release.tagName || process.env.TAG;
           const version = tag.replace(/^v/i, "");
+          // fork 只发布 Windows 附件；macOS / Linux 构建已在本工作流停用。
           const required = [
             "CodexPlusPlus-" + version + "-windows-x64-setup.exe",
-            "CodexPlusPlus-" + version + "-windows-x64.zip",
-            "CodexPlusPlus-" + version + "-macos-universal.dmg"
+            "CodexPlusPlus-" + version + "-windows-x64.zip"
           ];
           for (const name of required) {
             if (!(release.assets || []).some((asset) => asset.name === name && asset.size > 0)) {
@@ -770,8 +774,8 @@ jobs:
         run: gh release upload "$TAG" latest.json --clobber --repo "$REPO"
 
       - name: Publish Release
-        # 推 tag 的发版自动发布；补跑只在勾了 publish 时发布。两个平台都得在这一轮成功。
-        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows-installer.result == 'success' && needs.macos-dmg.result == 'success'
+        # 推 tag 的发版自动发布；补跑只在勾了 publish 时发布。Windows 成功即可，macOS 已停用。
+        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows-installer.result == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ env.RELEASE_TAG }}
@@ -794,7 +798,7 @@ jobs:
       - name: Refresh site
         # 官网只列已发布的版本，发布后重跑一次官网部署把新版本放上去。
         # GITHUB_TOKEN 做的发布不会触发其他工作流，workflow_dispatch 是例外。
-        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows-installer.result == 'success' && needs.macos-dmg.result == 'success'
+        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows-installer.result == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
