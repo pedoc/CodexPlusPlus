@@ -819,8 +819,10 @@ impl SQLiteStorageAdapter {
             "assigned_thread_id = ?1",
             &[&thread_id],
         )?;
-        let (file_sources, unreadable_rollouts) =
-            rollout_file_sources(tables.get("threads").and_then(Value::as_array));
+        let (file_sources, unreadable_rollouts) = rollout_file_sources(
+            tables.get("threads").and_then(Value::as_array),
+            self.codex_home.as_deref(),
+        );
         if !unreadable_rollouts.is_empty() {
             anyhow::bail!(
                 "rollout backup unreadable; database and original files were not deleted: {}",
@@ -2234,9 +2236,22 @@ fn read_rollout_meta_ids(path: &Path) -> Option<(Option<uuid::Uuid>, Option<uuid
     Some((meta_id, history_base))
 }
 
-fn rollout_file_sources(thread_rows: Option<&Vec<Value>>) -> (Vec<BackupFileSource>, Vec<String>) {
+fn rollout_file_sources(
+    thread_rows: Option<&Vec<Value>>,
+    codex_home: Option<&Path>,
+) -> (Vec<BackupFileSource>, Vec<String>) {
     let mut sources = Vec::new();
     let mut unreadable = Vec::new();
+    // 数据库里的 rollout_path 可能指向 Codex home 之外（迁移、共享或伪造的旧行）。
+    // 删除只能碰 home 内的文件；home 或路径解析失败时按「不可删」处理。
+    let canonical_home = codex_home.and_then(|home| home.canonicalize().ok());
+    let within_home = |path: &str| match (codex_home, canonical_home.as_deref()) {
+        (None, _) => true,
+        (Some(_), Some(home)) => Path::new(path)
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(home)),
+        (Some(_), None) => false,
+    };
     for row in thread_rows.into_iter().flatten() {
         let Some(path) = row
             .get("rollout_path")
@@ -2246,6 +2261,9 @@ fn rollout_file_sources(thread_rows: Option<&Vec<Value>>) -> (Vec<BackupFileSour
             continue;
         };
         for view in std::iter::once(path.to_string()).chain(wsl_path_alternative(path)) {
+            if !within_home(&view) {
+                continue;
+            }
             match File::open(&view) {
                 Ok(file) => match file.metadata() {
                     Ok(metadata) if metadata.is_file() => {
